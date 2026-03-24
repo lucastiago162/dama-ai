@@ -1,0 +1,2 @@
+[console_scripts]
+dama-ai = scripts.play:main
