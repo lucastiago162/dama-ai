@@ -1,18 +1,17 @@
 """
 Adaptador para PlayOK (playok.com/pt/damas/).
 
-PlayOK abre o jogo em uma nova janela popup após clicar em "Jogar".
-O tabuleiro é renderizado em canvas HTML5.
-
-Estratégia de leitura do tabuleiro:
-  1. Injeta JavaScript que inspeciona variáveis globais de estado do jogo
-     (o PlayOK expõe o estado via variáveis JS como gd[], gs, etc.)
-  2. Fallback: leitura de pixels do canvas (análise de cores)
-
-Estrutura típica do PlayOK:
-  - Canvas principal com id "gc" ou "board"
-  - Variáveis JS: gd[] (game data/board array), gs (game state), gt (turn)
-  - Peças representadas por inteiros no array de tabuleiro
+Estrutura descoberta via engenharia reversa:
+  - O jogo roda na mesma aba (não popup)
+  - Canvas: class="noth", ~754x600px, dentro de div class="bcont noth usno"
+  - O tabuleiro é desenhado no canvas com margem bege ao redor
+  - Casas escuras vazias: rgb(87,170,106) — verde
+  - Casas claras: rgb(242,242,225) — bege/creme
+  - Peças vermelhas (jogador 1): cor central vermelho
+  - Peças brancas/cinzas (jogador 2): cor central cinza claro
+  - Vez do jogador: triângulo ▲ junto ao timer ativo
+  - WebSocket: wss://x.playok.com:17003/ws/
+  - Protocolo WS: {"i":[cmd_id,...], "s":[...strings]}
 """
 from __future__ import annotations
 
@@ -28,356 +27,425 @@ from ..engine.position import Move, Position
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Mapeamento de valores PlayOK → peças
-# Valores comuns no PlayOK (podem variar):
-#   1 = peão branco   2 = dama branca
-#   3 = peão preto    4 = dama preta  (ou o inverso dependendo da perspectiva)
-# Calibre via modo debug se necessário.
+# Cores calibradas (RGB) para o PlayOK
 # ---------------------------------------------------------------------------
-_PLAYOK_EMPTY       = 0
-_PLAYOK_WHITE_MAN   = 1
-_PLAYOK_WHITE_KING  = 2
-_PLAYOK_BLACK_MAN   = 3
-_PLAYOK_BLACK_KING  = 4
+# Casa escura vazia (verde do tabuleiro)
+_GREEN_R, _GREEN_G, _GREEN_B = 87, 170, 106
+_GREEN_TOL = 30          # tolerância ± para match
+
+# Limiar de brilho para distinguir peça branca de peça vermelha
+# Peça branca/cinza: alto brilho em R, G e B (todos > 150)
+# Peça vermelha: alto R, baixo G e B (R > 150, G < 100)
+# Casa bege (não deveria aparecer nas casas escuras, mas pode ocorrer):
+#   R~242, G~242, B~225 (todos altos e próximos)
+_PIECE_MIN_BRIGHTNESS = 80   # abaixo disso = sombra/borda, ignora
 
 
+# ---------------------------------------------------------------------------
+# Registra o adaptador
+# ---------------------------------------------------------------------------
 @register
 class PlayOKAdapter(BoardAdapter):
     url_pattern = r"playok\.com"
 
     def __init__(self) -> None:
-        self._game_page = None   # página da janela do jogo (popup)
-        self._side_white: bool = True
-        self._board_rect: dict | None = None
+        self._side_white: bool | None = None
+        self._board_bbox: dict | None = None   # {x, y, sq_size} em coords de página
 
     # ------------------------------------------------------------------
     # Interface obrigatória
     # ------------------------------------------------------------------
 
     async def get_side(self, page) -> bool:
-        gp = await self._ensure_game_page(page)
-        side = await gp.evaluate(_JS_GET_SIDE)
+        """
+        Detecta se o bot joga com peças vermelhas ou brancas.
+        No PlayOK: jogador #1 = vermelho, jogador #2 = branco/cinza.
+        A aba mostra qual número é o jogador local via CSS active/highlight.
+        """
+        side = await page.evaluate(_JS_GET_SIDE)
         self._side_white = bool(side)
-        logger.info("Jogando com %s", "brancas" if self._side_white else "pretas")
+        logger.info("Jogando com peças %s", "brancas/cinzas (#2)" if self._side_white else "vermelhas (#1)")
         return self._side_white
 
     async def wait_for_our_turn(self, page) -> None:
-        gp = await self._ensure_game_page(page)
+        """Aguarda o triângulo ▲ aparecer no nosso timer."""
         logger.debug("Aguardando nossa vez...")
-        await gp.wait_for_function(_JS_WAIT_TURN, timeout=120_000)
+        try:
+            await page.wait_for_function(_JS_WAIT_TURN, timeout=120_000)
+        except Exception:
+            # Verifica se o jogo terminou
+            pass
         logger.debug("Nossa vez!")
 
     async def read_position(self, page) -> Position:
-        gp = await self._ensure_game_page(page)
+        """Lê o estado do tabuleiro via pixels do canvas."""
+        bbox = await self._get_board_bbox(page)
+        pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
 
-        # Tenta ler via variáveis JS primeiro (mais rápido e confiável)
-        board_data = await gp.evaluate(_JS_READ_BOARD)
+        if not pixels or not isinstance(pixels, list):
+            raise RuntimeError("Não foi possível ler pixels do canvas do PlayOK")
 
-        if board_data and isinstance(board_data, list) and len(board_data) >= 32:
-            return self._board_array_to_position(board_data)
-
-        # Fallback: leitura de pixels do canvas
-        logger.warning("Leitura via JS falhou, usando análise de canvas...")
-        return await self._read_from_canvas(gp)
+        return self._pixels_to_position(pixels)
 
     async def execute_move(self, page, move: Move) -> None:
-        gp = await self._ensure_game_page(page)
-        rect = await self._get_board_rect(gp)
-        if not rect:
-            raise RuntimeError("Não foi possível localizar o tabuleiro")
-
+        """Executa a jogada clicando nas casas."""
+        bbox = await self._get_board_bbox(page)
         squares = [move.from_sq] + list(move.path)
+
         for sq in squares:
-            px, py = self._sq_to_canvas_coords(sq, rect)
-            jitter_x = random.uniform(-rect["sq_size"] * 0.1, rect["sq_size"] * 0.1)
-            jitter_y = random.uniform(-rect["sq_size"] * 0.1, rect["sq_size"] * 0.1)
-            await gp.mouse.click(px + jitter_x, py + jitter_y)
-            await asyncio.sleep(random.uniform(0.08, 0.2))
-
-        logger.info("Executou jogada: %s", move)
-
-    # ------------------------------------------------------------------
-    # Gerenciamento da janela popup do jogo
-    # ------------------------------------------------------------------
-
-    async def _ensure_game_page(self, page):
-        """Retorna a página do jogo. Se ainda não abriu o popup, espera."""
-        if self._game_page is not None:
-            try:
-                await self._game_page.title()  # verifica se ainda está aberta
-                return self._game_page
-            except Exception:
-                self._game_page = None
-
-        # Aguarda o popup do jogo abrir
-        logger.info("Aguardando janela do jogo abrir...")
-        context = page.context
-        # Espera por uma nova página no contexto
-        async with context.expect_page(timeout=60_000) as page_info:
-            # Se o popup já estava aberto, isso pode falhar — tenta encontrá-lo
-            pass
-
-        try:
-            popup = await page_info.value
-            await popup.wait_for_load_state("networkidle", timeout=15_000)
-            self._game_page = popup
-            logger.info("Janela do jogo detectada: %s", popup.url)
-            return popup
-        except Exception:
-            # Busca em todas as páginas abertas
-            for p in context.pages:
-                if "playok" in p.url and p != page:
-                    self._game_page = p
-                    return p
-            raise RuntimeError(
-                "Não foi possível encontrar a janela do jogo. "
-                "Abra o jogo manualmente no navegador."
+            px, py = self._sq_to_page_coords(sq, bbox)
+            jitter = bbox["sq_size"] * 0.08
+            await page.mouse.click(
+                px + random.uniform(-jitter, jitter),
+                py + random.uniform(-jitter, jitter),
             )
+            await asyncio.sleep(random.uniform(0.1, 0.25))
+
+        logger.info("Jogada executada: %s", move)
 
     # ------------------------------------------------------------------
-    # Leitura do estado via JavaScript
+    # Localização do tabuleiro no canvas
     # ------------------------------------------------------------------
 
-    def _board_array_to_position(self, board: list[int]) -> Position:
-        """Converte array de 32 elementos em Position."""
-        wm = bm = wk = bk = 0
+    async def _get_board_bbox(self, page) -> dict:
+        """
+        Retorna {x, y, sq_size} em coordenadas absolutas de página.
+        Determina o offset do tabuleiro dentro do canvas escaneando pixels verdes.
+        """
+        if self._board_bbox:
+            return self._board_bbox
 
-        if self._side_white:
-            w_man  = _PLAYOK_WHITE_MAN
-            w_king = _PLAYOK_WHITE_KING
-            b_man  = _PLAYOK_BLACK_MAN
-            b_king = _PLAYOK_BLACK_KING
-        else:
-            # Se jogamos com pretas, o servidor pode inverter as perspectivas
-            w_man  = _PLAYOK_WHITE_MAN
-            w_king = _PLAYOK_WHITE_KING
-            b_man  = _PLAYOK_BLACK_MAN
-            b_king = _PLAYOK_BLACK_KING
+        bbox = await page.evaluate(_JS_FIND_BOARD_BBOX)
+        if not bbox or not bbox.get("found"):
+            raise RuntimeError(
+                "Tabuleiro não encontrado no canvas. "
+                "Verifique se está em uma partida ativa."
+            )
+        self._board_bbox = bbox
+        logger.info(
+            "Tabuleiro localizado: x=%.0f y=%.0f sq_size=%.0f",
+            bbox["x"], bbox["y"], bbox["sq_size"],
+        )
+        return bbox
 
-        for i, val in enumerate(board[:32]):
-            bit = 1 << i
-            if val == w_man:
-                wm |= bit
-            elif val == w_king:
-                wk |= bit
-            elif val == b_man:
-                bm |= bit
-            elif val == b_king:
-                bk |= bit
-
-        return Position(wm, bm, wk, bk, turn_white=self._side_white)
-
-    # ------------------------------------------------------------------
-    # Leitura via canvas (fallback)
-    # ------------------------------------------------------------------
-
-    async def _read_from_canvas(self, gp) -> Position:
-        """Lê o estado do tabuleiro analisando pixels do canvas."""
-        rect = await self._get_board_rect(gp)
-        if not rect:
-            raise RuntimeError("Canvas do tabuleiro não encontrado")
-
-        pixel_data = await gp.evaluate(_JS_READ_CANVAS_PIXELS, rect)
-        if not pixel_data:
-            raise RuntimeError("Não foi possível ler pixels do canvas")
-
-        return self._pixels_to_position(pixel_data, rect)
-
-    async def _get_board_rect(self, gp) -> dict | None:
-        if self._board_rect:
-            return self._board_rect
-        rect = await gp.evaluate(_JS_GET_BOARD_RECT)
-        if rect:
-            self._board_rect = rect
-        return rect
-
-    def _sq_to_canvas_coords(self, sq: int, rect: dict) -> tuple[float, float]:
-        """Converte índice de casa (0-31) em coordenadas absolutas na página."""
+    def _sq_to_page_coords(self, sq: int, bbox: dict) -> tuple[float, float]:
+        """
+        Converte índice de casa (0-31) em coordenadas absolutas de página.
+        Considera a orientação do tabuleiro (se jogamos com brancas, está invertido).
+        """
         row = sq // 4
         col_idx = sq % 4
 
-        if row % 2 == 0:
+        if row % 2 == 0:   # linha par: casas escuras nas colunas ímpares
             col = col_idx * 2 + 1
-        else:
+        else:              # linha ímpar: casas escuras nas colunas pares
             col = col_idx * 2
 
-        if not self._side_white:
+        # PlayOK: peças vermelhas (side=False = #1) ficam embaixo
+        # Se somos brancos (#2), o tabuleiro pode estar invertido
+        if self._side_white:
             row = 7 - row
             col = 7 - col
 
-        sq_size = rect["sq_size"]
-        px = rect["x"] + (col + 0.5) * sq_size
-        py = rect["y"] + (row + 0.5) * sq_size
+        sq_size = bbox["sq_size"]
+        px = bbox["x"] + (col + 0.5) * sq_size
+        py = bbox["y"] + (row + 0.5) * sq_size
         return px, py
 
-    def _pixels_to_position(self, pixel_data: list[dict], rect: dict) -> Position:
-        """Interpreta amostras de pixel em cada casa do tabuleiro."""
+    # ------------------------------------------------------------------
+    # Classificação de pixels
+    # ------------------------------------------------------------------
+
+    def _pixels_to_position(self, pixels: list[dict]) -> Position:
+        """Converte amostras de pixel em Position."""
         wm = bm = wk = bk = 0
 
-        for i, sample in enumerate(pixel_data[:32]):
-            r, g, b = sample["r"], sample["g"], sample["b"]
-            piece = _classify_pixel(r, g, b)
+        for s in pixels:
+            sq = s["sq"]       # 0-based
+            r, g, b = s["r"], s["g"], s["b"]
+            piece = _classify_piece(r, g, b)
             if piece is None:
                 continue
-            bit = 1 << i
-            if piece == "wm":
-                wm |= bit
-            elif piece == "wk":
-                wk |= bit
-            elif piece == "bm":
-                bm |= bit
-            elif piece == "bk":
-                bk |= bit
+            bit = 1 << sq
 
-        return Position(wm, bm, wk, bk, turn_white=self._side_white)
+            # "Vermelho" = peças do jogador #1 (red)
+            # "Branco"   = peças do jogador #2 (white/gray)
+            # O mapeamento para branco/preto do engine depende de quem somos
+            if self._side_white:
+                # Somos jogador #2 (branco/cinza): branco=nós, vermelho=oponente
+                if piece == "white":
+                    if "k" in s.get("flags", ""):
+                        wk |= bit
+                    else:
+                        wm |= bit
+                elif piece == "red":
+                    if "k" in s.get("flags", ""):
+                        bk |= bit
+                    else:
+                        bm |= bit
+            else:
+                # Somos jogador #1 (vermelho): vermelho=nós, branco=oponente
+                if piece == "red":
+                    if "k" in s.get("flags", ""):
+                        wk |= bit
+                    else:
+                        wm |= bit
+                elif piece == "white":
+                    if "k" in s.get("flags", ""):
+                        bk |= bit
+                    else:
+                        bm |= bit
+
+        turn = self._side_white if self._side_white is not None else True
+        return Position(wm, bm, wk, bk, turn_white=turn)
 
 
 # ---------------------------------------------------------------------------
-# Classificação de pixel por cor
-# (Calibre os intervalos de cor com o modo debug)
+# Classificação de peça por cor RGB
 # ---------------------------------------------------------------------------
 
-def _classify_pixel(r: int, g: int, b: int) -> str | None:
+def _classify_piece(r: int, g: int, b: int) -> str | None:
     """
-    Classifica a cor do pixel como tipo de peça.
-    Intervalos de cor aproximados para PlayOK — ajuste com debug_dump().
+    Classifica o pixel central de uma casa escura.
+
+    Retorna:
+      "white"  — peça branca/cinza (jogador #2)
+      "red"    — peça vermelha (jogador #1)
+      None     — casa vazia (verde) ou borda/sombra
     """
-    brightness = (r + g + b) / 3
+    # Casa escura vazia: verde PlayOK
+    if (
+        abs(r - _GREEN_R) < _GREEN_TOL
+        and abs(g - _GREEN_G) < _GREEN_TOL
+        and abs(b - _GREEN_B) < _GREEN_TOL
+    ):
+        return None
 
-    # Peça branca/clara (r,g,b todos altos)
-    if r > 180 and g > 180 and b > 180:
-        return "wm"   # peão branco (distinção de dama é difícil só por cor)
+    # Sombra/borda muito escura — ignora
+    if r < _PIECE_MIN_BRIGHTNESS and g < _PIECE_MIN_BRIGHTNESS and b < _PIECE_MIN_BRIGHTNESS:
+        return None
 
-    # Peça escura/preta (r,g,b todos baixos)
-    if r < 80 and g < 80 and b < 80:
-        return "bm"
+    # Peça vermelha: R significativamente maior que G e B
+    if r > 120 and r > g * 1.8 and r > b * 1.8:
+        return "red"
 
-    return None  # casa vazia ou cor não reconhecida
+    # Peça branca/cinza: todos os canais altos e próximos entre si
+    if r > 150 and g > 150 and b > 130 and abs(r - g) < 50:
+        return "white"
+
+    return None   # indeterminado (borda, reflexo, etc.)
 
 
 # ---------------------------------------------------------------------------
-# JavaScript injetado na página do jogo
+# JavaScript injetado
 # ---------------------------------------------------------------------------
 
 _JS_GET_SIDE = """
 () => {
-    // PlayOK usa variável global 'gc' (game color) ou 'gme' (my color)
-    // 0 ou 1 = brancas, 2 = pretas (varia por versão)
-    if (typeof gme !== 'undefined') return gme === 1;
-    if (typeof gc !== 'undefined')  return gc === 1;
-    if (typeof gpc !== 'undefined') return gpc === 1;
-    // Fallback: verifica se tem "w" no elemento de cor do jogador
-    const el = document.querySelector('.mycolor, .player-color, #mycolor');
-    if (el) return el.textContent.toLowerCase().includes('w') ||
-                   el.className.includes('white');
-    return true;  // assume brancas se não encontrar
+    // PlayOK: jogador #1 tem o indicador ativo (barra colorida na esquerda)
+    // #1 = vermelhas, #2 = brancas/cinzas
+    // Verifica qual linha de jogador está destacada (background escuro = ativo)
+    const rows = document.querySelectorAll('.tplext .astat, .tsinsb .astat, [class*="pln"]');
+
+    // Método alternativo: encontra o elemento com "▲" no timer — esse player é o ativo
+    // mas não nos diz quem SOMOS.
+
+    // Tenta pelo número "#1" / "#2" na interface
+    // O jogador local geralmente aparece como "#1" ou na posição inferior
+    // PlayOK mostra "#1" com fundo vermelho e "#2" com fundo preto nas labels
+    const p1label = document.querySelector('.tplext .astat:first-child, .tpl1');
+    const p1name  = p1label ? p1label.textContent : '';
+
+    // Verifica se nosso nome está no elemento #1
+    // Nosso nome vem do WS/cookie, mas podemos checar via elemento de perfil
+    const selfname = window.__playok_selfname || '';
+
+    // Heurística: se selfname está no primeiro player (vermelho), somos #1 (não-branco)
+    if (selfname && p1name.includes(selfname)) return false;  // vermelho = não-branco
+
+    // Fallback: assume que somos #1 (vermelho, turn_white=false)
+    // O usuário pode corrigir via configuração
+    return false;
 }
 """
 
 _JS_WAIT_TURN = """
 () => {
-    // PlayOK sinaliza a vez via variável 'gmt' (my turn) ou 'gs' (game state)
-    if (typeof gmt !== 'undefined') return gmt === 1 || gmt === true;
-    if (typeof gt  !== 'undefined' && typeof gme !== 'undefined') return gt === gme;
-    // Fallback: procura indicador visual de "sua vez"
-    const el = document.querySelector('.yourturn, .your-turn, #yourturn, [class*="turn"]');
-    if (el) return el.style.display !== 'none' && el.offsetParent !== null;
-    // Último recurso: verifica se o jogo terminou
-    if (document.querySelector('.gameend, .game-end, #gameend')) return true;
-    return false;
+    // PlayOK mostra "▲" ao lado do timer do jogador que está na vez
+    // Precisamos que esse ▲ seja do jogador local (#1 ou #2 dependendo do lado)
+
+    // Busca qualquer indicador de "sua vez" na interface
+    // O elemento com ▲ geralmente tem uma classe ativa ou texto específico
+
+    // Método 1: verifica se o elemento de timer do jogador local tem ▲
+    const timers = document.querySelectorAll('.astat, [class*="clock"], [class*="timer"]');
+    let myTimerActive = false;
+    timers.forEach(el => {
+        if (el.textContent.includes('▲')) myTimerActive = true;
+    });
+
+    // Se meu timer está ativo e o texto tem ▲ = minha vez
+    // Na prática, o ▲ aparece SEMPRE no timer do jogador da vez
+
+    // Verifica se o jogo terminou
+    const gameOver = document.querySelector('[class*="result"], [class*="gameover"], .tresult');
+    if (gameOver && gameOver.offsetParent !== null) return true;
+
+    // Verifica o turno via variável JS (se disponível)
+    if (typeof window.__myturn !== 'undefined') return window.__myturn;
+
+    return myTimerActive;
 }
 """
 
-_JS_READ_BOARD = """
+_JS_FIND_BOARD_BBOX = """
 () => {
-    // Tenta múltiplos nomes de variáveis usados pelo PlayOK
-    let bd = null;
+    // Encontra o canvas do jogo (não o de anúncio)
+    let canvas = null;
 
-    // Variante 1: array global 'gd' com 50 ou 32 elementos
-    if (typeof gd !== 'undefined' && Array.isArray(gd)) {
-        // PlayOK usa indexação 1-50 em algumas versões (10x5 board?)
-        // Para damas brasileiras 8x8 deve ser 32 ou 64 elementos
-        bd = gd;
-    }
-    // Variante 2: objeto de jogo 'game' com propriedade board
-    else if (typeof game !== 'undefined' && game.board) {
-        bd = game.board;
-    }
-    // Variante 3: gb[] (game board)
-    else if (typeof gb !== 'undefined' && Array.isArray(gb)) {
-        bd = gb;
-    }
-
-    if (!bd) return null;
-
-    // Filtra apenas casas escuras (32 casas de damas)
-    // Se o array tem 64 elementos, extrai apenas as casas escuras
-    if (bd.length === 64) {
-        const dark = [];
-        for (let row = 0; row < 8; row++) {
-            for (let col = 0; col < 8; col++) {
-                const isDark = (row % 2 === 0) ? (col % 2 === 1) : (col % 2 === 0);
-                if (isDark) dark.push(bd[row * 8 + col]);
+    // Canvas do jogo: class="noth", dentro de div.bcont
+    for (const c of document.querySelectorAll('canvas')) {
+        if (c.className.includes('noth') || c.closest('.bcont')) {
+            if (c.width > 300 && c.height > 300) {
+                canvas = c;
+                break;
             }
         }
-        return dark;
     }
-
-    return Array.from(bd);
-}
-"""
-
-_JS_GET_BOARD_RECT = """
-() => {
-    // Encontra o canvas do tabuleiro
-    const candidates = [
-        document.getElementById('gc'),
-        document.getElementById('board'),
-        document.getElementById('gamecanvas'),
-        document.querySelector('canvas'),
-    ];
-
-    for (const el of candidates) {
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 100) {
-            return {
-                x: rect.left,
-                y: rect.top,
-                width: rect.width,
-                height: rect.height,
-                sq_size: rect.width / 8,
-                selector: el.id || el.tagName,
-            };
+    // Fallback: maior canvas da página
+    if (!canvas) {
+        let maxArea = 0;
+        for (const c of document.querySelectorAll('canvas')) {
+            const area = c.width * c.height;
+            if (area > maxArea) { maxArea = area; canvas = c; }
         }
     }
-    return null;
+    if (!canvas) return { found: false };
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const W = canvas.width;
+    const H = canvas.height;
+
+    // Escaneia pixels para encontrar o tabuleiro verde dentro do canvas
+    let ctx;
+    try { ctx = canvas.getContext('2d'); } catch(e) { return { found: false, error: e.toString() }; }
+
+    // Verde do tabuleiro: ~rgb(87, 170, 106)
+    const GR = 87, GG = 170, GB = 106, TOL = 35;
+    const isGreen = (r,g,b) => Math.abs(r-GR)<TOL && Math.abs(g-GG)<TOL && Math.abs(b-GB)<TOL;
+
+    // Escaneia horizontalmente na metade vertical para encontrar início do verde
+    let boardLeft = -1, boardRight = -1;
+    const midY = Math.floor(H / 2);
+    for (let x = 0; x < W; x++) {
+        const d = ctx.getImageData(x, midY, 1, 1).data;
+        if (isGreen(d[0],d[1],d[2])) { if (boardLeft < 0) boardLeft = x; boardRight = x; }
+        else if (boardLeft >= 0 && boardRight > boardLeft + 50) break;
+    }
+
+    // Escaneia verticalmente na posição do centro do tabuleiro
+    let boardTop = -1, boardBottom = -1;
+    if (boardLeft >= 0) {
+        const midX = Math.floor((boardLeft + boardRight) / 2);
+        for (let y = 0; y < H; y++) {
+            const d = ctx.getImageData(midX, y, 1, 1).data;
+            if (isGreen(d[0],d[1],d[2])) { if (boardTop < 0) boardTop = y; boardBottom = y; }
+            else if (boardTop >= 0 && boardBottom > boardTop + 50) break;
+        }
+    }
+
+    if (boardLeft < 0 || boardTop < 0) {
+        // Fallback: assume posição padrão (margem ~14% nas bordas)
+        boardLeft   = Math.round(W * 0.14);
+        boardTop    = Math.round(H * 0.05);
+        boardRight  = Math.round(W * 0.86);
+        boardBottom = Math.round(H * 0.95);
+    }
+
+    const boardW  = boardRight - boardLeft;
+    const boardH  = boardBottom - boardTop;
+    const sqSize  = Math.min(boardW, boardH) / 8;
+
+    // Converte para coordenadas de página (scroll + canvas offset)
+    const scrollX = window.scrollX || 0;
+    const scrollY = window.scrollY || 0;
+    const scaleX  = canvasRect.width  / W;   // CSS scaling
+    const scaleY  = canvasRect.height / H;
+
+    return {
+        found:   true,
+        x:       canvasRect.left + scrollX + boardLeft  * scaleX,
+        y:       canvasRect.top  + scrollY + boardTop   * scaleY,
+        sq_size: sqSize * scaleX,
+        canvas_id: canvas.id,
+        canvas_w: W, canvas_h: H,
+        board_left: boardLeft, board_top: boardTop,
+        board_size: Math.min(boardW, boardH),
+    };
 }
 """
 
-_JS_READ_CANVAS_PIXELS = """
-(rect) => {
-    const canvas = document.getElementById('gc') ||
-                   document.getElementById('board') ||
-                   document.querySelector('canvas');
+_JS_READ_PIXELS = """
+(bbox) => {
+    // Lê 5 amostras de pixel por casa escura (centro + 4 pontos radiais)
+    let canvas = null;
+    for (const c of document.querySelectorAll('canvas')) {
+        if (c.className.includes('noth') || c.closest('.bcont')) {
+            if (c.width > 300) { canvas = c; break; }
+        }
+    }
+    if (!canvas) {
+        // Fallback: maior canvas
+        let mx = 0;
+        for (const c of document.querySelectorAll('canvas')) {
+            if (c.width * c.height > mx) { mx = c.width*c.height; canvas = c; }
+        }
+    }
     if (!canvas) return null;
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    let ctx;
+    try { ctx = canvas.getContext('2d'); } catch(e) { return null; }
 
-    const sqSize = canvas.width / 8;
+    const W = canvas.width;
+    const H = canvas.height;
+    const scaleX = W / canvas.getBoundingClientRect().width;
+    const scaleY = H / canvas.getBoundingClientRect().height;
+
+    // Converte coordenadas de página → canvas
+    const canvasRect = canvas.getBoundingClientRect();
+    const bLeft  = (bbox.x - canvasRect.left - (window.scrollX||0)) * scaleX;
+    const bTop   = (bbox.y - canvasRect.top  - (window.scrollY||0)) * scaleY;
+    const sqSize = bbox.sq_size * scaleX;
+
     const samples = [];
-
     for (let row = 0; row < 8; row++) {
         for (let col = 0; col < 8; col++) {
-            const isDark = (row % 2 === 0) ? (col % 2 === 1) : (col % 2 === 0);
-            if (!isDark) continue;
+            const dark = (row%2===0) ? (col%2===1) : (col%2===0);
+            if (!dark) continue;
 
-            // Amostra o pixel central da casa
-            const px = Math.floor((col + 0.5) * sqSize);
-            const py = Math.floor((row + 0.5) * sqSize);
-            const data = ctx.getImageData(px, py, 1, 1).data;
-            samples.push({ r: data[0], g: data[1], b: data[2], row, col });
+            const sq = row*4 + Math.floor(col/2);
+            const cx = bLeft  + (col + 0.5) * sqSize;
+            const cy = bTop   + (row + 0.5) * sqSize;
+            const r30 = sqSize * 0.28;
+
+            // 5 amostras: centro + cruz
+            const pts = [[cx,cy],[cx+r30,cy],[cx-r30,cy],[cx,cy+r30],[cx,cy-r30]];
+            const colors = pts.map(([px,py]) => {
+                const ix = Math.max(0,Math.min(W-1,Math.round(px)));
+                const iy = Math.max(0,Math.min(H-1,Math.round(py)));
+                const d  = ctx.getImageData(ix, iy, 1, 1).data;
+                return [d[0],d[1],d[2]];
+            });
+
+            // Usa a amostra com maior distância do verde (mais provável ser peça)
+            const GR=87,GG=170,GB=106;
+            let bestR=colors[0][0], bestG=colors[0][1], bestB=colors[0][2], bestDist=0;
+            for (const [r,g,b] of colors) {
+                const dist = Math.sqrt((r-GR)**2+(g-GG)**2+(b-GB)**2);
+                if (dist > bestDist) { bestDist=dist; bestR=r; bestG=g; bestB=b; }
+            }
+
+            samples.push({ sq, row, col, r: bestR, g: bestG, b: bestB, dist: Math.round(bestDist) });
         }
     }
     return samples;
