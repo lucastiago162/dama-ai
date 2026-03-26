@@ -10,6 +10,10 @@ from ..engine.position import Move, Position
 
 class BoardAdapter(ABC):
 
+    async def setup_context(self, context) -> None:
+        """Injeta scripts/interceptors no contexto do navegador (antes das páginas carregarem)."""
+        pass
+
     @property
     @abstractmethod
     def url_pattern(self) -> str:

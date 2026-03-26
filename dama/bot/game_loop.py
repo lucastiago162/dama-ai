@@ -80,6 +80,10 @@ async def run(config: Config) -> None:
             "  → Clique em 'nova mesa de jogo' ou entre numa partida"
         )
 
+        # Cria adapter e injeta interceptor WS em todas as abas futuras
+        adapter = get_adapter(config.url)
+        await adapter.setup_context(context)
+
         # Aguarda até aparecer o canvas do jogo
         game_page = None
         for _ in range(300):   # até 5 minutos
@@ -92,7 +96,6 @@ async def run(config: Config) -> None:
             logger.error("Timeout aguardando tabuleiro.")
             return
 
-        adapter = get_adapter(config.url)
         side_white = await adapter.get_side(game_page)
 
         logger.info(

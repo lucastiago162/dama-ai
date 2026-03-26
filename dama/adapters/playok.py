@@ -18,12 +18,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import Any
+import re
 
 from playwright._impl._errors import TargetClosedError
 
 from .base import BoardAdapter
 from .registry import register
+from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,17 @@ class PlayOKAdapter(BoardAdapter):
         self._side_white: bool | None = None
         self._player_num: int = 1              # 1 ou 2
         self._board_bbox: dict | None = None   # {x, y, sq_size} em coords de página
+        self._current_pos: Position | None = None   # posição rastreada via WS
+        self._applied_move_count: int = 0           # quantos movimentos já aplicamos
+
+    # ------------------------------------------------------------------
+    # Configuração do contexto
+    # ------------------------------------------------------------------
+
+    async def setup_context(self, context) -> None:
+        """Injeta o interceptor de WebSocket em todas as páginas do contexto."""
+        await context.add_init_script(_JS_WS_INTERCEPTOR)
+        logger.info("Interceptor WebSocket instalado no contexto.")
 
     # ------------------------------------------------------------------
     # Interface obrigatória
@@ -68,6 +80,8 @@ class PlayOKAdapter(BoardAdapter):
         side = await page.evaluate(_JS_GET_SIDE)
         self._side_white = bool(side)
         self._player_num = 1 if self._side_white else 2
+        self._current_pos = Position.initial()
+        self._applied_move_count = 0
         logger.info(
             "Jogando com peças %s (#%d)",
             "brancas/cinzas" if self._side_white else "vermelhas",
@@ -104,26 +118,104 @@ class PlayOKAdapter(BoardAdapter):
         logger.debug("Nossa vez!")
 
     async def read_position(self, page) -> Position:
-        """Lê o estado do tabuleiro via pixels do canvas."""
-        bbox = await self._get_board_bbox(page)
-        pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
+        """Reconstrói o estado do tabuleiro aplicando os movimentos recebidos via WS."""
+        if self._current_pos is None:
+            self._current_pos = Position.initial()
+            self._applied_move_count = 0
 
-        if not pixels or not isinstance(pixels, list):
-            raise RuntimeError("Não foi possível ler pixels do canvas do PlayOK")
+        await self._sync_position_from_ws(page)
+        return self._current_pos
 
-        # Log de diagnóstico: amostras das primeiras 12 casas (3 linhas)
-        for s in pixels[:12]:
-            r, g, b = s["r"], s["g"], s["b"]
-            cls = _classify_piece(r, g, b)
-            logger.debug(
-                "sq%02d r%dc%d rgb(%3d,%3d,%3d) → %s",
-                s["sq"], s["row"], s["col"], r, g, b, cls or "vazio",
-            )
+    async def _sync_position_from_ws(self, page) -> None:
+        """Aplica movimentos novos do histórico WS à posição atual."""
+        try:
+            history = await page.evaluate("() => window._ws_state ? window._ws_state.moveHistory : []")
+        except Exception:
+            return
 
-        return self._pixels_to_position(pixels)
+        if not history:
+            return
+
+        new_moves = history[self._applied_move_count:]
+        for entry in new_moves:
+            alg = entry.get("alg", "")
+            try:
+                self._apply_alg_move(alg)
+                logger.debug("Aplicado WS: %s → pos hash=%d", alg, hash(self._current_pos))
+            except Exception as exc:
+                logger.warning("Não foi possível aplicar movimento WS %r: %s", alg, exc)
+            self._applied_move_count += 1
 
     async def execute_move(self, page, move: Move) -> None:
-        """Executa a jogada clicando nas casas."""
+        """Executa a jogada via WebSocket (sem mouse)."""
+        try:
+            await self._execute_move_ws(page, move)
+        except Exception as exc:
+            logger.warning("WS falhou (%s), tentando mouse...", exc)
+            await self._execute_move_mouse(page, move)
+
+    async def _execute_move_ws(self, page, move: Move) -> None:
+        """Envia jogada via WebSocket usando os códigos do servidor."""
+        state = await page.evaluate("() => window._ws_state ? {tableId: window._ws_state.tableId, validCodes: window._ws_state.validCodes, hasWs: !!window._ws_state.ws} : null")
+        if not state or not state.get("hasWs"):
+            raise RuntimeError("WebSocket não interceptado")
+
+        valid_codes = state.get("validCodes") or []
+        table_id = state.get("tableId")
+
+        if not valid_codes:
+            raise RuntimeError("Nenhum código de movimento disponível")
+        if not table_id:
+            raise RuntimeError("tableId não detectado")
+
+        # Gera todos os movimentos legais e ordena pelo mesmo critério dos códigos:
+        # code = 2*from_sq + 288*to_sq + C  (C constante — cancelado ao ordenar)
+        legal_moves = generate_moves(self._current_pos)
+        if not legal_moves:
+            raise RuntimeError("Sem movimentos legais")
+
+        def code_key(m: Move) -> int:
+            return 2 * m.from_sq + 288 * m.to_sq
+
+        sorted_moves = sorted(legal_moves, key=code_key)
+        sorted_codes = sorted(valid_codes)
+
+        if len(sorted_codes) != len(sorted_moves):
+            logger.warning(
+                "Divergência: %d códigos WS vs %d movimentos do engine",
+                len(sorted_codes), len(sorted_moves),
+            )
+
+        try:
+            move_idx = sorted_moves.index(move)
+        except ValueError:
+            # Fallback: procura por (from_sq, to_sq)
+            move_idx = next(
+                (i for i, m in enumerate(sorted_moves)
+                 if m.from_sq == move.from_sq and m.to_sq == move.to_sq),
+                None,
+            )
+            if move_idx is None:
+                raise RuntimeError(f"Movimento {move} não encontrado na lista legal")
+
+        if move_idx >= len(sorted_codes):
+            raise RuntimeError("Índice de movimento fora do range de códigos")
+
+        code = sorted_codes[move_idx]
+        time_spent = random.randint(30, 80)  # ms simulando tempo de pensamento
+
+        await page.evaluate(
+            """([tableId, code, timeSpent]) => {
+                const ws = window._ws_state.ws;
+                if (!ws || ws.readyState !== 1) throw new Error('WS não está aberto');
+                ws.send(JSON.stringify({i: [92, tableId, 1, code, timeSpent]}));
+            }""",
+            [table_id, code, time_spent],
+        )
+        logger.info("Jogada WS: %s → code=%d (table=%d)", move, code, table_id)
+
+    async def _execute_move_mouse(self, page, move: Move) -> None:
+        """Executa a jogada clicando nas casas (fallback)."""
         bbox = await self._get_board_bbox(page)
         squares = [move.from_sq] + list(move.path)
 
@@ -136,7 +228,51 @@ class PlayOKAdapter(BoardAdapter):
             )
             await asyncio.sleep(random.uniform(0.1, 0.25))
 
-        logger.info("Jogada executada: %s", move)
+        logger.info("Jogada mouse: %s", move)
+
+    # ------------------------------------------------------------------
+    # Rastreamento de posição via notação algébrica (WS)
+    # ------------------------------------------------------------------
+
+    def _apply_alg_move(self, alg: str) -> None:
+        """Aplica um movimento em notação algébrica PlayOK à posição atual.
+
+        Formato: "c3-d4" (simples) ou "c3xe5" ou "c3xe5xg3" (capturas).
+        As casas são sempre no referencial do jogador #1 (brancas embaixo, linha 1=baixo).
+        """
+        parts = re.split(r"[-x]", alg.strip())
+        sqs = [_alg_to_sq(p.strip()) for p in parts if p.strip()]
+        if len(sqs) < 2:
+            raise ValueError(f"Algébrico inválido: {alg!r}")
+
+        from_sq = sqs[0]
+        to_sq = sqs[-1]
+
+        if self._current_pos is None:
+            self._current_pos = Position.initial()
+
+        legal = generate_moves(self._current_pos)
+        # Procura por (from_sq, to_sq) exatos
+        matched = [m for m in legal if m.from_sq == from_sq and m.to_sq == to_sq]
+        if not matched:
+            # Pode ser que o engine esteja com a vez errada — tenta inverter
+            flipped = Position(
+                self._current_pos.white_men, self._current_pos.black_men,
+                self._current_pos.white_kings, self._current_pos.black_kings,
+                not self._current_pos.turn_white,
+            )
+            legal = generate_moves(flipped)
+            matched = [m for m in legal if m.from_sq == from_sq and m.to_sq == to_sq]
+            if matched:
+                self._current_pos = flipped
+            else:
+                raise ValueError(
+                    f"Movimento {alg!r} (sq{from_sq}→sq{to_sq}) não encontrado. "
+                    f"Posição: wm={bin(self._current_pos.white_men)} "
+                    f"bm={bin(self._current_pos.black_men)}"
+                )
+
+        self._current_pos = self._current_pos.apply_move(matched[0])
 
     # ------------------------------------------------------------------
     # Localização do tabuleiro no canvas
@@ -239,6 +375,30 @@ class PlayOKAdapter(BoardAdapter):
 
 
 # ---------------------------------------------------------------------------
+# Conversão de notação algébrica → índice de casa (0-31)
+# ---------------------------------------------------------------------------
+
+def _alg_to_sq(sq_str: str) -> int:
+    """Converte notação algébrica PlayOK ("c3") em índice 0-31 do engine.
+
+    Referencial PlayOK: coluna a-h (esquerda→direita), linha 1-8 (baixo→cima).
+    Brancas (jogador #1) ficam embaixo (linhas 1-3 no início).
+
+    Layout do engine (0-indexed):
+      linha 0 (topo):    casas escuras nas cols 1,3,5,7
+      linha 7 (baixo):   casas escuras nas cols 0,2,4,6
+    """
+    col = ord(sq_str[0].lower()) - ord('a')  # 0=a … 7=h
+    row = int(sq_str[1:])                    # 1=baixo … 8=cima
+    engine_row = 8 - row                     # 0=topo, 7=baixo
+    if engine_row % 2 == 0:                  # linha par → casas escuras nas cols ÍMPARES
+        col_idx = (col - 1) // 2
+    else:                                    # linha ímpar → casas escuras nas cols PARES
+        col_idx = col // 2
+    return engine_row * 4 + col_idx
+
+
+# ---------------------------------------------------------------------------
 # Classificação de peça por cor RGB
 # ---------------------------------------------------------------------------
 
@@ -327,6 +487,66 @@ _JS_WAIT_TURN = """
 
     return triangle.style.visibility !== 'hidden';
 }
+"""
+
+_JS_WS_INTERCEPTOR = """
+(function() {
+    if (window._ws_state) return;
+
+    window._ws_state = {
+        ws: null,
+        tableId: null,
+        validCodes: [],
+        moveHistory: []
+    };
+
+    var _OrigWS = window.WebSocket;
+
+    function _onMessage(evt) {
+        try {
+            var msg = JSON.parse(evt.data);
+            var arr = msg.i;
+            if (!Array.isArray(arr) || arr.length < 2) return;
+            var state = window._ws_state;
+
+            if (arr[0] === 90) {
+                state.tableId = arr[1];
+                // Encontra padrão "5, N, code1, code2, ..." dentro do array
+                var codes = [];
+                for (var j = 3; j < arr.length - 2; j++) {
+                    if (arr[j] === 5) {
+                        var n = arr[j + 1];
+                        if (n > 0 && n < 50 && j + 1 + n < arr.length) {
+                            var slice = arr.slice(j + 2, j + 2 + n);
+                            if (slice.every(function(c) { return typeof c === 'number' && c > 100; })) {
+                                codes = slice;
+                                break;
+                            }
+                        }
+                    }
+                }
+                state.validCodes = codes;
+
+            } else if (arr[0] === 92 && msg.s && msg.s.length > 0) {
+                state.moveHistory.push({alg: msg.s[0], code: arr[3], player: arr[2]});
+                state.validCodes = [];
+            }
+        } catch(e) {}
+    }
+
+    function _PatchedWS(url, protocols) {
+        var ws = protocols !== undefined ? new _OrigWS(url, protocols) : new _OrigWS(url);
+        ws.addEventListener('message', _onMessage);
+        window._ws_state.ws = ws;
+        return ws;
+    }
+    _PatchedWS.prototype = _OrigWS.prototype;
+    _PatchedWS.CONNECTING = _OrigWS.CONNECTING;
+    _PatchedWS.OPEN = _OrigWS.OPEN;
+    _PatchedWS.CLOSING = _OrigWS.CLOSING;
+    _PatchedWS.CLOSED = _OrigWS.CLOSED;
+    window.WebSocket = _PatchedWS;
+})();
 """
 
 _JS_FIND_BOARD_BBOX = """
