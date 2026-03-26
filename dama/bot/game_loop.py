@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from playwright._impl._errors import TargetClosedError
+
 from ..adapters import get_adapter
 from ..browser.driver import create_browser
 from ..engine.position import Position
@@ -34,22 +36,31 @@ _JS_GAME_OVER = """
 """
 
 
+_JS_HAS_BOARD = """
+    () => {
+        for (const c of document.querySelectorAll('canvas')) {
+            if ((c.className.includes('noth') || c.closest('.bcont'))
+                && c.width > 300) return true;
+        }
+        return false;
+    }
+"""
+
+
+async def _page_has_board(page) -> bool:
+    try:
+        return await page.evaluate(_JS_HAS_BOARD)
+    except Exception:
+        return False
+
+
 async def _get_game_page(context, main_url: str):
     """
     PlayOK abre o jogo em uma segunda aba.
     Retorna a página do jogo (a que tiver o canvas do tabuleiro).
     """
     for page in context.pages:
-        has_canvas = await page.evaluate("""
-            () => {
-                for (const c of document.querySelectorAll('canvas')) {
-                    if ((c.className.includes('noth') || c.closest('.bcont'))
-                        && c.width > 300) return true;
-                }
-                return false;
-            }
-        """)
-        if has_canvas:
+        if await _page_has_board(page):
             return page
     return context.pages[-1]
 
@@ -73,16 +84,7 @@ async def run(config: Config) -> None:
         game_page = None
         for _ in range(300):   # até 5 minutos
             game_page = await _get_game_page(context, config.url)
-            has_board = await game_page.evaluate("""
-                () => {
-                    for (const c of document.querySelectorAll('canvas')) {
-                        if ((c.className.includes('noth') || c.closest('.bcont'))
-                            && c.width > 300) return true;
-                    }
-                    return false;
-                }
-            """)
-            if has_board:
+            if await _page_has_board(game_page):
                 logger.info("Tabuleiro detectado!")
                 break
             await asyncio.sleep(1)
@@ -94,15 +96,25 @@ async def run(config: Config) -> None:
         side_white = await adapter.get_side(game_page)
 
         logger.info(
-            "Bot iniciado | peças=%s | tempo_por_jogada=%dms",
+            "Bot iniciado | peças=%s (#%d) | tempo_por_jogada=%dms",
             "brancas/cinzas" if side_white else "vermelhas",
+            1 if side_white else 2,
             config.move_time_ms,
         )
 
         while True:
             try:
+                # Verifica se a página ainda está aberta
+                if game_page.is_closed():
+                    logger.info("Página do jogo foi fechada.")
+                    break
+
                 # Aguarda nossa vez
                 await adapter.wait_for_our_turn(game_page)
+
+                if game_page.is_closed():
+                    logger.info("Jogo encerrado (página fechada).")
+                    break
 
                 # Verifica se o jogo terminou
                 game_over = await game_page.evaluate(_JS_GAME_OVER)
@@ -121,10 +133,12 @@ async def run(config: Config) -> None:
                         turn_white=side_white,
                     )
 
-                logger.debug(
-                    "Posição: wm=%032b bm=%032b wk=%d bk=%d",
-                    pos.white_men, pos.black_men,
-                    pos.white_kings, pos.black_kings,
+                logger.info(
+                    "Posição: wm=%d bm=%d wk=%d bk=%d",
+                    bin(pos.white_men).count('1'),
+                    bin(pos.black_men).count('1'),
+                    bin(pos.white_kings).count('1'),
+                    bin(pos.black_kings).count('1'),
                 )
 
                 # Calcula melhor jogada
@@ -135,8 +149,14 @@ async def run(config: Config) -> None:
                 await adapter.execute_move(game_page, move)
 
                 # Pequena pausa para o servidor processar
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.5)
 
+                # Aguarda a vez do oponente E depois a nossa vez de volta
+                await adapter.wait_for_our_turn(game_page, after_move=True)
+
+            except TargetClosedError:
+                logger.info("Jogo encerrado (conexão perdida ou aba fechada).")
+                break
             except Exception as e:
                 logger.error("Erro no loop: %s", e, exc_info=True)
                 await asyncio.sleep(1)

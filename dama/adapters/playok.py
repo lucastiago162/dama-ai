@@ -20,6 +20,8 @@ import logging
 import random
 from typing import Any
 
+from playwright._impl._errors import TargetClosedError
+
 from .base import BoardAdapter
 from .registry import register
 from ..engine.position import Move, Position
@@ -50,6 +52,7 @@ class PlayOKAdapter(BoardAdapter):
 
     def __init__(self) -> None:
         self._side_white: bool | None = None
+        self._player_num: int = 1              # 1 ou 2
         self._board_bbox: dict | None = None   # {x, y, sq_size} em coords de página
 
     # ------------------------------------------------------------------
@@ -64,16 +67,39 @@ class PlayOKAdapter(BoardAdapter):
         """
         side = await page.evaluate(_JS_GET_SIDE)
         self._side_white = bool(side)
-        logger.info("Jogando com peças %s", "brancas/cinzas (#2)" if self._side_white else "vermelhas (#1)")
+        self._player_num = 1 if self._side_white else 2
+        logger.info(
+            "Jogando com peças %s (#%d)",
+            "brancas/cinzas" if self._side_white else "vermelhas",
+            self._player_num,
+        )
         return self._side_white
 
-    async def wait_for_our_turn(self, page) -> None:
-        """Aguarda o triângulo ▲ aparecer no nosso timer."""
-        logger.debug("Aguardando nossa vez...")
+    async def wait_for_our_turn(self, page, after_move: bool = False) -> None:
+        """Aguarda o triângulo CSS ficar visível no nosso timer.
+
+        Se after_move=True, espera primeiro o triângulo SUMIR (oponente jogando),
+        depois espera voltar (nossa vez de novo). Evita loop infinito no mesmo turno.
+        """
         try:
-            await page.wait_for_function(_JS_WAIT_TURN, timeout=120_000)
+            if after_move:
+                # Espera nossa vez acabar (triângulo some — oponente recebe a vez)
+                logger.debug("Aguardando oponente (#%d)...", 3 - self._player_num)
+                await page.wait_for_function(
+                    _JS_WAIT_TURN,
+                    arg=3 - self._player_num,  # número do oponente
+                    timeout=120_000,
+                )
+            # Agora espera ser nossa vez de novo
+            logger.debug("Aguardando nossa vez (jogador #%d)...", self._player_num)
+            await page.wait_for_function(
+                _JS_WAIT_TURN,
+                arg=self._player_num,
+                timeout=120_000,
+            )
+        except TargetClosedError:
+            raise
         except Exception:
-            # Verifica se o jogo terminou
             pass
         logger.debug("Nossa vez!")
 
@@ -84,6 +110,15 @@ class PlayOKAdapter(BoardAdapter):
 
         if not pixels or not isinstance(pixels, list):
             raise RuntimeError("Não foi possível ler pixels do canvas do PlayOK")
+
+        # Log de diagnóstico: amostras das primeiras 12 casas (3 linhas)
+        for s in pixels[:12]:
+            r, g, b = s["r"], s["g"], s["b"]
+            cls = _classify_piece(r, g, b)
+            logger.debug(
+                "sq%02d r%dc%d rgb(%3d,%3d,%3d) → %s",
+                s["sq"], s["row"], s["col"], r, g, b, cls or "vazio",
+            )
 
         return self._pixels_to_position(pixels)
 
@@ -123,8 +158,11 @@ class PlayOKAdapter(BoardAdapter):
             )
         self._board_bbox = bbox
         logger.info(
-            "Tabuleiro localizado: x=%.0f y=%.0f sq_size=%.0f",
+            "Tabuleiro localizado: x=%.0f y=%.0f sq_size=%.1f | "
+            "canvas=%dx%d board_px=%d scaleX=%.3f",
             bbox["x"], bbox["y"], bbox["sq_size"],
+            bbox["canvas_w"], bbox["canvas_h"],
+            bbox.get("board_size", 0), bbox.get("scale_x", 1),
         )
         return bbox
 
@@ -242,145 +280,127 @@ def _classify_piece(r: int, g: int, b: int) -> str | None:
 
 _JS_GET_SIDE = """
 () => {
-    // PlayOK: jogador #1 tem o indicador ativo (barra colorida na esquerda)
-    // #1 = vermelhas, #2 = brancas/cinzas
-    // Verifica qual linha de jogador está destacada (background escuro = ativo)
-    const rows = document.querySelectorAll('.tplext .astat, .tsinsb .astat, [class*="pln"]');
+    // PlayOK: #1 = peças BRANCAS/CINZAS, #2 = peças VERMELHAS
+    // O indicador de cor do #1 tem background: rgb(255,255,255) (branco)
+    //
+    // Extrai o username do cookie ksession=hash:username:num
+    const ks = document.cookie.match(/ksession=[^:]+:([^:;]+)/);
+    const selfname = ks ? ks[1] : null;
 
-    // Método alternativo: encontra o elemento com "▲" no timer — esse player é o ativo
-    // mas não nos diz quem SOMOS.
+    // Estrutura: .tplcont tem dois filhos diretos
+    //   children[0] = coluna do #1 (float:left)
+    //   children[1] = coluna do #2 (float:right)
+    const tplcont = document.querySelector('.tplcont');
+    if (tplcont && selfname) {
+        const cols = Array.from(tplcont.children);
+        for (let i = 0; i < cols.length; i++) {
+            if (cols[i].textContent.includes(selfname)) {
+                // i=0 → somos #1 → peças brancas → side_white=true
+                // i=1 → somos #2 → peças vermelhas → side_white=false
+                return i === 0;
+            }
+        }
+    }
 
-    // Tenta pelo número "#1" / "#2" na interface
-    // O jogador local geralmente aparece como "#1" ou na posição inferior
-    // PlayOK mostra "#1" com fundo vermelho e "#2" com fundo preto nas labels
-    const p1label = document.querySelector('.tplext .astat:first-child, .tpl1');
-    const p1name  = p1label ? p1label.textContent : '';
-
-    // Verifica se nosso nome está no elemento #1
-    // Nosso nome vem do WS/cookie, mas podemos checar via elemento de perfil
-    const selfname = window.__playok_selfname || '';
-
-    // Heurística: se selfname está no primeiro player (vermelho), somos #1 (não-branco)
-    if (selfname && p1name.includes(selfname)) return false;  // vermelho = não-branco
-
-    // Fallback: assume que somos #1 (vermelho, turn_white=false)
-    // O usuário pode corrigir via configuração
-    return false;
+    // Fallback: assume #1 (brancas) se não detectou
+    return true;
 }
 """
 
 _JS_WAIT_TURN = """
-() => {
-    // PlayOK mostra "▲" ao lado do timer do jogador que está na vez
-    // Precisamos que esse ▲ seja do jogador local (#1 ou #2 dependendo do lado)
+(playerNum) => {
+    // PlayOK: o triângulo ativo é um div CSS com visibility:visible/hidden
+    // .tplext[0] = timer do #1, .tplext[1] = timer do #2
+    // playerNum: 1 ou 2
 
-    // Busca qualquer indicador de "sua vez" na interface
-    // O elemento com ▲ geralmente tem uma classe ativa ou texto específico
-
-    // Método 1: verifica se o elemento de timer do jogador local tem ▲
-    const timers = document.querySelectorAll('.astat, [class*="clock"], [class*="timer"]');
-    let myTimerActive = false;
-    timers.forEach(el => {
-        if (el.textContent.includes('▲')) myTimerActive = true;
-    });
-
-    // Se meu timer está ativo e o texto tem ▲ = minha vez
-    // Na prática, o ▲ aparece SEMPRE no timer do jogador da vez
-
-    // Verifica se o jogo terminou
-    const gameOver = document.querySelector('[class*="result"], [class*="gameover"], .tresult');
+    // Verifica se o jogo terminou (qualquer resultado visível)
+    const gameOver = document.querySelector('.tresult, [class*="result"], [class*="gameover"]');
     if (gameOver && gameOver.offsetParent !== null) return true;
 
-    // Verifica o turno via variável JS (se disponível)
-    if (typeof window.__myturn !== 'undefined') return window.__myturn;
+    const timers = document.querySelectorAll('.tplext');
+    const myTimer = timers[playerNum - 1];
+    if (!myTimer) return false;
 
-    return myTimerActive;
+    // O triângulo é o div com border-bottom dentro do .tplext
+    const triangle = myTimer.querySelector('div[style*="border-bottom"]');
+    if (!triangle) return false;
+
+    return triangle.style.visibility !== 'hidden';
 }
 """
 
 _JS_FIND_BOARD_BBOX = """
 () => {
-    // Encontra o canvas do jogo (não o de anúncio)
+    // Encontra o canvas do jogo
     let canvas = null;
-
-    // Canvas do jogo: class="noth", dentro de div.bcont
     for (const c of document.querySelectorAll('canvas')) {
-        if (c.className.includes('noth') || c.closest('.bcont')) {
-            if (c.width > 300 && c.height > 300) {
-                canvas = c;
-                break;
-            }
+        if ((c.className.includes('noth') || c.closest('.bcont'))
+            && c.width > 300 && c.height > 300) {
+            canvas = c; break;
         }
     }
-    // Fallback: maior canvas da página
     if (!canvas) {
-        let maxArea = 0;
-        for (const c of document.querySelectorAll('canvas')) {
-            const area = c.width * c.height;
-            if (area > maxArea) { maxArea = area; canvas = c; }
-        }
+        let mx = 0;
+        for (const c of document.querySelectorAll('canvas'))
+            if (c.width * c.height > mx) { mx = c.width * c.height; canvas = c; }
     }
     if (!canvas) return { found: false };
 
-    const canvasRect = canvas.getBoundingClientRect();
-    const W = canvas.width;
-    const H = canvas.height;
-
-    // Escaneia pixels para encontrar o tabuleiro verde dentro do canvas
     let ctx;
-    try { ctx = canvas.getContext('2d'); } catch(e) { return { found: false, error: e.toString() }; }
+    try { ctx = canvas.getContext('2d'); }
+    catch(e) { return { found: false, error: e.toString() }; }
+
+    const W = canvas.width, H = canvas.height;
+    const canvasRect = canvas.getBoundingClientRect();
 
     // Verde do tabuleiro: ~rgb(87, 170, 106)
     const GR = 87, GG = 170, GB = 106, TOL = 35;
-    const isGreen = (r,g,b) => Math.abs(r-GR)<TOL && Math.abs(g-GG)<TOL && Math.abs(b-GB)<TOL;
+    const isGreen = (r,g,b) =>
+        Math.abs(r-GR)<TOL && Math.abs(g-GG)<TOL && Math.abs(b-GB)<TOL;
 
-    // Escaneia horizontalmente na metade vertical para encontrar início do verde
-    let boardLeft = -1, boardRight = -1;
-    const midY = Math.floor(H / 2);
-    for (let x = 0; x < W; x++) {
-        const d = ctx.getImageData(x, midY, 1, 1).data;
-        if (isGreen(d[0],d[1],d[2])) { if (boardLeft < 0) boardLeft = x; boardRight = x; }
-        else if (boardLeft >= 0 && boardRight > boardLeft + 50) break;
-    }
+    // Lê TODOS os pixels de uma vez (uma chamada só — eficiente)
+    const img = ctx.getImageData(0, 0, W, H).data;
 
-    // Escaneia verticalmente na posição do centro do tabuleiro
-    let boardTop = -1, boardBottom = -1;
-    if (boardLeft >= 0) {
-        const midX = Math.floor((boardLeft + boardRight) / 2);
-        for (let y = 0; y < H; y++) {
-            const d = ctx.getImageData(midX, y, 1, 1).data;
-            if (isGreen(d[0],d[1],d[2])) { if (boardTop < 0) boardTop = y; boardBottom = y; }
-            else if (boardTop >= 0 && boardBottom > boardTop + 50) break;
+    let bLeft = W, bRight = -1, bTop = H, bBottom = -1;
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            const i = (y * W + x) * 4;
+            if (isGreen(img[i], img[i+1], img[i+2])) {
+                if (x < bLeft)   bLeft   = x;
+                if (x > bRight)  bRight  = x;
+                if (y < bTop)    bTop    = y;
+                if (y > bBottom) bBottom = y;
+            }
         }
     }
 
-    if (boardLeft < 0 || boardTop < 0) {
-        // Fallback: assume posição padrão (margem ~14% nas bordas)
-        boardLeft   = Math.round(W * 0.14);
-        boardTop    = Math.round(H * 0.05);
-        boardRight  = Math.round(W * 0.86);
-        boardBottom = Math.round(H * 0.95);
+    if (bRight < 0 || bBottom < 0) {
+        // Fallback: margem típica ~14% horizontal, ~5% vertical
+        bLeft   = Math.round(W * 0.14);
+        bRight  = Math.round(W * 0.86);
+        bTop    = Math.round(H * 0.05);
+        bBottom = Math.round(H * 0.95);
     }
 
-    const boardW  = boardRight - boardLeft;
-    const boardH  = boardBottom - boardTop;
-    const sqSize  = Math.min(boardW, boardH) / 8;
+    const boardW  = bRight  - bLeft;
+    const boardH  = bBottom - bTop;
+    const sqSize  = Math.min(boardW, boardH) / 8;  // pixels lógicos por casa
 
-    // Converte para coordenadas de página (scroll + canvas offset)
+    // Converte posição lógica → coordenadas CSS de página
     const scrollX = window.scrollX || 0;
     const scrollY = window.scrollY || 0;
-    const scaleX  = canvasRect.width  / W;   // CSS scaling
+    const scaleX  = canvasRect.width  / W;
     const scaleY  = canvasRect.height / H;
 
     return {
-        found:   true,
-        x:       canvasRect.left + scrollX + boardLeft  * scaleX,
-        y:       canvasRect.top  + scrollY + boardTop   * scaleY,
-        sq_size: sqSize * scaleX,
-        canvas_id: canvas.id,
-        canvas_w: W, canvas_h: H,
-        board_left: boardLeft, board_top: boardTop,
+        found:      true,
+        x:          canvasRect.left + scrollX + bLeft  * scaleX,
+        y:          canvasRect.top  + scrollY + bTop   * scaleY,
+        sq_size:    sqSize * scaleX,
+        canvas_w:   W,  canvas_h:   H,
+        board_left: bLeft, board_top: bTop,
         board_size: Math.min(boardW, boardH),
+        scale_x:    scaleX,
     };
 }
 """
