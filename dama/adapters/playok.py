@@ -24,6 +24,7 @@ from playwright._impl._errors import TargetClosedError
 
 from .base import BoardAdapter
 from .registry import register
+from ..engine.bitboard import RAY_NE, RAY_NW, RAY_SE, RAY_SW, WHITE_PROMOTION_MASK, BLACK_PROMOTION_MASK
 from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
 
@@ -60,6 +61,8 @@ class PlayOKAdapter(BoardAdapter):
         self._expect_own_echo: bool = False         # True após executar nosso lance (aguarda eco WS)
         self._own_echo_remaining: int = 0           # legs restantes a pular no eco WS
         self._last_sent_code: int | None = None     # código WS do nosso último lance
+        self._sync_failure_count: int = 0           # falhas consecutivas de _apply_alg_move
+        self._needs_canvas_resync: bool = False     # flag para forçar releitura do canvas
 
     # ------------------------------------------------------------------
     # Configuração do contexto
@@ -135,13 +138,43 @@ class PlayOKAdapter(BoardAdapter):
         logger.debug("Nossa vez!")
 
     async def read_position(self, page) -> Position:
-        """Reconstrói o estado do tabuleiro aplicando os movimentos recebidos via WS."""
+        """Reconstrói o estado do tabuleiro aplicando os movimentos recebidos via WS.
+
+        Se o rastreamento via WS falhar consecutivamente, relê do canvas.
+        """
         if self._current_pos is None:
             self._current_pos = Position.initial()
             self._applied_move_count = 0
 
-        await self._sync_position_from_ws(page)
+        if self._needs_canvas_resync:
+            await self._resync_from_canvas(page)
+        else:
+            await self._sync_position_from_ws(page)
         return self._current_pos
+
+    async def _resync_from_canvas(self, page) -> None:
+        """Relê a posição do tabuleiro via pixels do canvas e reinicia o rastreamento WS."""
+        try:
+            bbox = await self._get_board_bbox(page)
+            pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
+            if pixels:
+                pos = self._pixels_to_position(pixels)
+                self._current_pos = pos
+                self._needs_canvas_resync = False
+                self._sync_failure_count = 0
+                # Reinicia o contador para ignorar histórico antigo
+                try:
+                    self._applied_move_count = await page.evaluate(
+                        "() => window._ws_state ? window._ws_state.moveHistory.length : 0"
+                    )
+                except Exception:
+                    pass
+                logger.info("Resync por canvas: wm=%d bm=%d wk=%d bk=%d",
+                            bin(pos.white_men).count('1'), bin(pos.black_men).count('1'),
+                            bin(pos.white_kings).count('1'), bin(pos.black_kings).count('1'))
+        except Exception as exc:
+            logger.warning("Falha no resync por canvas: %s", exc)
+            self._needs_canvas_resync = False  # evita loop infinito
 
     async def _sync_position_from_ws(self, page) -> None:
         """Aplica movimentos novos do histórico WS à posição atual."""
@@ -173,9 +206,18 @@ class PlayOKAdapter(BoardAdapter):
 
             try:
                 self._apply_alg_move(alg)
+                self._sync_failure_count = 0
                 logger.debug("Aplicado WS: %s → pos hash=%d", alg, hash(self._current_pos))
             except Exception as exc:
                 logger.warning("Não foi possível aplicar movimento WS %r: %s", alg, exc)
+                self._sync_failure_count += 1
+                if self._sync_failure_count >= 3:
+                    logger.warning("Muitas falhas de sync (%d) — agendando resync por canvas",
+                                   self._sync_failure_count)
+                    self._needs_canvas_resync = True
+                    self._sync_failure_count = 0
+                    self._applied_move_count += 1
+                    break  # para de processar histórico; próxima leitura vem do canvas
             self._applied_move_count += 1
 
     async def execute_move(self, page, move: Move, search_pos: Position | None = None) -> None:
@@ -357,9 +399,15 @@ class PlayOKAdapter(BoardAdapter):
     def _apply_alg_move(self, alg: str) -> None:
         """Aplica um movimento em notação algébrica PlayOK à posição atual.
 
-        Formato: "c3-d4" (simples) ou "c3xe5" ou "c3xe5xg3" (capturas).
-        As casas são sempre no referencial do jogador #1 (brancas embaixo, linha 1=baixo).
+        Aplica diretamente nos bitboards sem depender de generate_moves.
+        Formato: "c3-d4" (simples) ou "c3xe5" ou "c3xe5xg3" (capturas de dama).
+        As casas intermediárias nas capturas são destinos de aterrissagem;
+        as peças capturadas são aquelas encontradas nos diagonais entre casas consecutivas.
         """
+        if self._current_pos is None:
+            self._current_pos = Position.initial()
+
+        is_capture = 'x' in alg
         parts = re.split(r"[-x]", alg.strip())
         sqs = [_alg_to_sq(p.strip()) for p in parts if p.strip()]
         if len(sqs) < 2:
@@ -367,32 +415,63 @@ class PlayOKAdapter(BoardAdapter):
 
         from_sq = sqs[0]
         to_sq = sqs[-1]
+        from_bit = 1 << from_sq
+        to_bit = 1 << to_sq
 
-        if self._current_pos is None:
-            self._current_pos = Position.initial()
+        pos = self._current_pos
+        wm, bm, wk, bk = pos.white_men, pos.black_men, pos.white_kings, pos.black_kings
 
-        legal = generate_moves(self._current_pos)
-        # Procura por (from_sq, to_sq) exatos
-        matched = [m for m in legal if m.from_sq == from_sq and m.to_sq == to_sq]
-        if not matched:
-            # Pode ser que o engine esteja com a vez errada — tenta inverter
-            flipped = Position(
-                self._current_pos.white_men, self._current_pos.black_men,
-                self._current_pos.white_kings, self._current_pos.black_kings,
-                not self._current_pos.turn_white,
+        # Identifica a peça em from_sq; tenta também com turno invertido
+        def _locate(wm, bm, wk, bk):
+            if from_bit & wm: return 'man', True
+            if from_bit & wk: return 'king', True
+            if from_bit & bm: return 'man', False
+            if from_bit & bk: return 'king', False
+            return None, None
+
+        piece_type, side_white = _locate(wm, bm, wk, bk)
+        if piece_type is None:
+            # Tenta com turno invertido — turn não afeta os bitmaps, mas ajuda diagnóstico
+            raise ValueError(
+                f"Movimento {alg!r}: sem peça em sq{from_sq}. "
+                f"wm={bin(wm)} bm={bin(bm)} wk={bin(wk)} bk={bin(bk)}"
             )
-            legal = generate_moves(flipped)
-            matched = [m for m in legal if m.from_sq == from_sq and m.to_sq == to_sq]
-            if matched:
-                self._current_pos = flipped
-            else:
-                raise ValueError(
-                    f"Movimento {alg!r} (sq{from_sq}→sq{to_sq}) não encontrado. "
-                    f"Posição: wm={bin(self._current_pos.white_men)} "
-                    f"bm={bin(self._current_pos.black_men)}"
-                )
 
-        self._current_pos = self._current_pos.apply_move(matched[0])
+        # Para capturas, encontra as peças capturadas nos diagonais entre casas consecutivas.
+        # As casas intermediárias na notação são destinos de aterrissagem da dama (ou do peão),
+        # e as peças capturadas estão ENTRE elas no diagonal.
+        captured_mask = 0
+        if is_capture:
+            occupied = (wm | bm | wk | bk) & ~from_bit  # remove a peça que está se movendo
+            for i in range(len(sqs) - 1):
+                cap = _find_piece_between(occupied, sqs[i], sqs[i + 1])
+                if cap:
+                    captured_mask |= cap
+                    occupied &= ~cap  # remove peça capturada para não contar duas vezes
+
+        # Aplica o movimento nos bitboards
+        if side_white:
+            if piece_type == 'man':
+                wm = (wm & ~from_bit) | to_bit
+                if to_bit & WHITE_PROMOTION_MASK:
+                    wm &= ~to_bit
+                    wk |= to_bit
+            else:
+                wk = (wk & ~from_bit) | to_bit
+            bm &= ~captured_mask
+            bk &= ~captured_mask
+        else:
+            if piece_type == 'man':
+                bm = (bm & ~from_bit) | to_bit
+                if to_bit & BLACK_PROMOTION_MASK:
+                    bm &= ~to_bit
+                    bk |= to_bit
+            else:
+                bk = (bk & ~from_bit) | to_bit
+            wm &= ~captured_mask
+            wk &= ~captured_mask
+
+        self._current_pos = Position(wm, bm, wk, bk, not side_white)
 
     # ------------------------------------------------------------------
     # Localização do tabuleiro no canvas
@@ -492,6 +571,32 @@ class PlayOKAdapter(BoardAdapter):
 
         turn = self._side_white if self._side_white is not None else True
         return Position(wm, bm, wk, bk, turn_white=turn)
+
+
+# ---------------------------------------------------------------------------
+# Helpers de bitboard para _apply_alg_move
+# ---------------------------------------------------------------------------
+
+def _find_piece_between(occupied: int, sq1: int, sq2: int) -> int:
+    """Retorna bitmask da primeira peça ocupada no diagonal entre sq1 e sq2 (exclusive).
+
+    Usado para encontrar peças capturadas em notações de captura de dama,
+    onde as casas intermediárias são destinos de aterrissagem, não peças capturadas.
+    """
+    bit2 = 1 << sq2
+    for ray in (RAY_NE, RAY_NW, RAY_SE, RAY_SW):
+        r = ray[sq1]
+        if not (r & bit2):
+            continue  # sq2 não está neste raio a partir de sq1
+        rem = r
+        while rem:
+            b = rem & -rem
+            rem ^= b
+            if b == bit2:
+                break  # chegou em sq2 sem encontrar peça — captura sem peça no caminho
+            if b & occupied:
+                return b  # primeira peça entre sq1 e sq2
+    return 0
 
 
 # ---------------------------------------------------------------------------

@@ -19,22 +19,38 @@ logger = logging.getLogger(__name__)
 
 _JS_GAME_OVER = """
 () => {
-    // PlayOK: jogo encerrado tem elemento de resultado ou botão "nova partida"
-    const selectors = [
-        '.tresult', '.result-wrap', '[class*="gameover"]',
-        '[class*="result"]', 'button.butnewgame',
-    ];
+    // PlayOK: jogo encerrado tem o botão "início" (butnewgame) visível
+    const btn = document.querySelector('button.butnewgame');
+    if (btn && btn.offsetParent !== null) return true;
+    // Ou elemento de resultado visível
+    const selectors = ['.tresult', '.result-wrap', '[class*="gameover"]'];
     for (const sel of selectors) {
         const el = document.querySelector(sel);
         if (el && el.offsetParent !== null) return true;
     }
-    // Verifica se ambos os timers pararam (sem ▲)
-    const hasTriangle = document.body.textContent.includes('▲');
-    // Se não há mais ▲ em nenhum timer e o jogo estava em andamento = acabou
     return false;
 }
 """
 
+_JS_CLICK_START = """
+() => {
+    // Clica no botão "início" (butnewgame) se visível
+    const btn = document.querySelector('button.butnewgame');
+    if (btn && btn.offsetParent !== null) {
+        btn.click();
+        return true;
+    }
+    // Fallback: qualquer botão com texto "início" ou "iniciar"
+    for (const b of document.querySelectorAll('button')) {
+        const t = b.textContent.trim().toLowerCase();
+        if ((t === 'início' || t === 'iniciar' || t === 'start') && b.offsetParent !== null) {
+            b.click();
+            return true;
+        }
+    }
+    return false;
+}
+"""
 
 _JS_HAS_BOARD = """
     () => {
@@ -63,6 +79,21 @@ async def _get_game_page(context, main_url: str):
         if await _page_has_board(page):
             return page
     return context.pages[-1]
+
+
+async def _wait_for_start_button(page, timeout_s: int = 60) -> bool:
+    """Aguarda e clica no botão 'início' quando aparecer. Retorna True se clicou."""
+    logger.info("Aguardando botão 'início'...")
+    for _ in range(timeout_s * 2):  # verifica a cada 0.5s
+        try:
+            clicked = await page.evaluate(_JS_CLICK_START)
+            if clicked:
+                logger.info("Botão 'início' clicado — nova partida iniciada.")
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    return False
 
 
 async def run(config: Config) -> None:
@@ -96,6 +127,10 @@ async def run(config: Config) -> None:
             logger.error("Timeout aguardando tabuleiro.")
             return
 
+        # Tenta clicar em "início" se já estiver esperando
+        await game_page.evaluate(_JS_CLICK_START)
+        await asyncio.sleep(1)
+
         side_white = await adapter.get_side(game_page)
 
         logger.info(
@@ -112,6 +147,24 @@ async def run(config: Config) -> None:
                     logger.info("Página do jogo foi fechada.")
                     break
 
+                # Verifica se o jogo terminou (botão "início" visível)
+                game_over = await game_page.evaluate(_JS_GAME_OVER)
+                if game_over:
+                    logger.info("Jogo encerrado — aguardando nova partida...")
+                    clicked = await _wait_for_start_button(game_page, timeout_s=120)
+                    if not clicked:
+                        logger.info("Sem nova partida em 2 minutos — encerrando.")
+                        break
+                    # Aguarda o tabuleiro reaparecer após clicar em "início"
+                    await asyncio.sleep(2)
+                    side_white = await adapter.get_side(game_page)
+                    logger.info(
+                        "Nova partida | peças=%s (#%d)",
+                        "brancas/cinzas" if side_white else "vermelhas",
+                        1 if side_white else 2,
+                    )
+                    continue
+
                 # Aguarda nossa vez
                 await adapter.wait_for_our_turn(game_page)
 
@@ -119,14 +172,18 @@ async def run(config: Config) -> None:
                     logger.info("Jogo encerrado (página fechada).")
                     break
 
-                # Verifica se o jogo terminou
+                # Verifica game over novamente (pode ter acontecido durante a espera)
                 game_over = await game_page.evaluate(_JS_GAME_OVER)
                 if game_over:
-                    logger.info("Jogo encerrado.")
-                    break
+                    continue  # volta ao topo do loop para tratar game over
 
                 # Lê a posição
                 pos = await adapter.read_position(game_page)
+
+                # Tabuleiro vazio = jogo encerrado ou posição inválida
+                if not pos.white_pieces and not pos.black_pieces:
+                    logger.warning("Posição vazia detectada — possível fim de jogo.")
+                    continue
 
                 # Força a vez correta
                 if side_white != pos.turn_white:

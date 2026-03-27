@@ -182,7 +182,7 @@ def _king_capture_rec(
                 origin, land_sq, new_occupied, enemies,
                 new_path, new_captured, result,
             )
-            if not deeper:
+            if not deeper and land_sq != origin:
                 result.append(Move(
                     from_sq=origin,
                     path=tuple(new_path),
