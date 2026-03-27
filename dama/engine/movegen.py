@@ -72,10 +72,10 @@ def _man_capture_rec(
     ne, nw, se, sw = NEIGHBORS[sq]
     # (vizinho inimigo em potencial, casa de aterrissagem correspondente)
     jump_pairs = [
-        (ne, NEIGHBORS[lsb(ne)][3] if ne else 0),   # NE → aterissa SW do NE = SW[NE[sq]]
-        (nw, NEIGHBORS[lsb(nw)][2] if nw else 0),   # NW → aterissa SE do NW = SE[NW[sq]]
-        (se, NEIGHBORS[lsb(se)][1] if se else 0),   # SE → aterissa NW do SE = NW[SE[sq]]
-        (sw, NEIGHBORS[lsb(sw)][0] if sw else 0),   # SW → aterissa NE do SW = NE[SW[sq]]
+        (ne, NEIGHBORS[lsb(ne)][0] if ne else 0),   # NE → aterissa NE do NE = NE[NE[sq]]
+        (nw, NEIGHBORS[lsb(nw)][1] if nw else 0),   # NW → aterissa NW do NW = NW[NW[sq]]
+        (se, NEIGHBORS[lsb(se)][2] if se else 0),   # SE → aterissa SE do SE = SE[SE[sq]]
+        (sw, NEIGHBORS[lsb(sw)][3] if sw else 0),   # SW → aterissa SW do SW = SW[SW[sq]]
     ]
 
     extended = False

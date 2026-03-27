@@ -57,6 +57,9 @@ class PlayOKAdapter(BoardAdapter):
         self._board_bbox: dict | None = None   # {x, y, sq_size} em coords de página
         self._current_pos: Position | None = None   # posição rastreada via WS
         self._applied_move_count: int = 0           # quantos movimentos já aplicamos
+        self._expect_own_echo: bool = False         # True após executar nosso lance (aguarda eco WS)
+        self._own_echo_remaining: int = 0           # legs restantes a pular no eco WS
+        self._last_sent_code: int | None = None     # código WS do nosso último lance
 
     # ------------------------------------------------------------------
     # Configuração do contexto
@@ -81,7 +84,16 @@ class PlayOKAdapter(BoardAdapter):
         self._side_white = bool(side)
         self._player_num = 1 if self._side_white else 2
         self._current_pos = Position.initial()
-        self._applied_move_count = 0
+        self._expect_own_echo = False
+        self._own_echo_remaining = 0
+        self._last_sent_code = None
+        # Pula movimentos de partidas anteriores que já estão no histórico WS
+        try:
+            self._applied_move_count = await page.evaluate(
+                "() => window._ws_state ? window._ws_state.moveHistory.length : 0"
+            )
+        except Exception:
+            self._applied_move_count = 0
         logger.info(
             "Jogando com peças %s (#%d)",
             "brancas/cinzas" if self._side_white else "vermelhas",
@@ -90,21 +102,26 @@ class PlayOKAdapter(BoardAdapter):
         return self._side_white
 
     async def wait_for_our_turn(self, page, after_move: bool = False) -> None:
-        """Aguarda o triângulo CSS ficar visível no nosso timer.
+        """Aguarda ser nossa vez de jogar.
 
-        Se after_move=True, espera primeiro o triângulo SUMIR (oponente jogando),
-        depois espera voltar (nossa vez de novo). Evita loop infinito no mesmo turno.
+        Indicador primário: validCodes WS não-vazio (servidor liberou nosso turno).
+        Fallback: triângulo CSS no timer do jogador.
+
+        Se after_move=True, garante primeiro que os validCodes estejam limpos
+        (confirmando que nossa jogada foi registrada) antes de aguardar o retorno.
         """
         try:
             if after_move:
-                # Espera nossa vez acabar (triângulo some — oponente recebe a vez)
+                # Garante que os validCodes da jogada anterior foram limpos
+                # (servidor confirma nossa jogada → limpa códigos)
+                for _ in range(20):   # até 2s
+                    await asyncio.sleep(0.1)
+                    codes_empty = not await page.evaluate(_JS_HAS_VALID_CODES)
+                    if codes_empty:
+                        break
                 logger.debug("Aguardando oponente (#%d)...", 3 - self._player_num)
-                await page.wait_for_function(
-                    _JS_WAIT_TURN,
-                    arg=3 - self._player_num,  # número do oponente
-                    timeout=120_000,
-                )
-            # Agora espera ser nossa vez de novo
+
+            # Espera nossa vez: validCodes não-vazio ou triângulo CSS
             logger.debug("Aguardando nossa vez (jogador #%d)...", self._player_num)
             await page.wait_for_function(
                 _JS_WAIT_TURN,
@@ -139,6 +156,21 @@ class PlayOKAdapter(BoardAdapter):
         new_moves = history[self._applied_move_count:]
         for entry in new_moves:
             alg = entry.get("alg", "")
+            entry_code = entry.get("code")
+
+            # Pula ecos do nosso próprio lance (1 eco por leg de multi-jump)
+            if self._expect_own_echo and (
+                entry_code == self._last_sent_code
+                or entry.get("player") == self._player_num
+            ):
+                self._own_echo_remaining -= 1
+                if self._own_echo_remaining <= 0:
+                    self._expect_own_echo = False
+                    self._own_echo_remaining = 0
+                self._applied_move_count += 1
+                logger.debug("Eco do nosso lance pulado: %s", alg)
+                continue
+
             try:
                 self._apply_alg_move(alg)
                 logger.debug("Aplicado WS: %s → pos hash=%d", alg, hash(self._current_pos))
@@ -146,73 +178,161 @@ class PlayOKAdapter(BoardAdapter):
                 logger.warning("Não foi possível aplicar movimento WS %r: %s", alg, exc)
             self._applied_move_count += 1
 
-    async def execute_move(self, page, move: Move) -> None:
+    async def execute_move(self, page, move: Move, search_pos: Position | None = None) -> None:
         """Executa a jogada via WebSocket (sem mouse)."""
         try:
-            await self._execute_move_ws(page, move)
+            await self._execute_move_ws(page, move, search_pos=search_pos)
         except Exception as exc:
             logger.warning("WS falhou (%s), tentando mouse...", exc)
             await self._execute_move_mouse(page, move)
+        # Aplica o lance imediatamente ao _current_pos (não aguarda eco WS)
+        if self._current_pos is not None:
+            self._current_pos = self._current_pos.apply_move(move)
+        # Quantas confirmações WS esperamos pular (1 por leg do multi-jump)
+        self._expect_own_echo = True
+        self._own_echo_remaining = len(move.path)  # 1 por leg
 
-    async def _execute_move_ws(self, page, move: Move) -> None:
-        """Envia jogada via WebSocket usando os códigos do servidor."""
-        state = await page.evaluate("() => window._ws_state ? {tableId: window._ws_state.tableId, validCodes: window._ws_state.validCodes, hasWs: !!window._ws_state.ws} : null")
-        if not state or not state.get("hasWs"):
-            raise RuntimeError("WebSocket não interceptado")
+    async def _execute_move_ws(self, page, move: Move, search_pos: Position | None = None) -> None:
+        """Envia jogada via WebSocket usando os códigos do servidor.
 
-        valid_codes = state.get("validCodes") or []
-        table_id = state.get("tableId")
+        O PlayOK processa capturas múltiplas leg a leg: cada salto é um
+        envio WS separado. O servidor fornece novos validCodes após cada leg.
+        """
+        # Constrói a sequência de legs: (from_sq, to_sq) por salto
+        legs = [(move.from_sq, move.path[0])]
+        for i in range(1, len(move.path)):
+            legs.append((move.path[i - 1], move.path[i]))
 
-        if not valid_codes:
-            raise RuntimeError("Nenhum código de movimento disponível")
-        if not table_id:
-            raise RuntimeError("tableId não detectado")
+        for leg_idx, (leg_from, leg_to) in enumerate(legs):
+            # Leg 0: aguarda até 500ms (validCodes podem ter sumido durante a busca de 3s)
+            # Legs intermediárias: aguarda até 2s para o servidor enviar novos códigos
+            wait_ms = 2000 if leg_idx > 0 else 500
+            valid_codes, table_id = await self._wait_for_valid_codes(page, wait_ms=wait_ms)
 
-        # Gera todos os movimentos legais e ordena pelo mesmo critério dos códigos:
-        # code = 2*from_sq + 288*to_sq + C  (C constante — cancelado ao ordenar)
-        legal_moves = generate_moves(self._current_pos)
-        if not legal_moves:
-            raise RuntimeError("Sem movimentos legais")
+            if not valid_codes:
+                raise RuntimeError(
+                    f"Nenhum código WS disponível para leg {leg_idx + 1}/{len(legs)}"
+                )
 
-        def code_key(m: Move) -> int:
-            return 2 * m.from_sq + 288 * m.to_sq
+            # Ordena os movimentos legais pelo critério do servidor para esta leg.
+            # Na leg 0 usa search_pos (posição que foi buscada) ou _current_pos como fallback;
+            # nas seguintes, apenas os códigos disponíveis (captura forçada normalmente).
+            if leg_idx == 0:
+                ref_pos = search_pos if search_pos is not None else self._current_pos
+                legal_moves = generate_moves(ref_pos)
+                if not legal_moves:
+                    raise RuntimeError("Sem movimentos legais")
 
-        sorted_moves = sorted(legal_moves, key=code_key)
-        sorted_codes = sorted(valid_codes)
+                def code_key(m: Move) -> int:
+                    # Usa o PRIMEIRO destino do movimento (path[0]) — é o que o servidor
+                    # usa para indexar, pois ele processa leg a leg.
+                    return 2 * m.from_sq + 288 * m.path[0]
 
-        if len(sorted_codes) != len(sorted_moves):
-            logger.warning(
-                "Divergência: %d códigos WS vs %d movimentos do engine",
-                len(sorted_codes), len(sorted_moves),
+                sorted_moves = sorted(legal_moves, key=code_key)
+                sorted_codes = sorted(valid_codes)
+
+                if len(sorted_codes) != len(sorted_moves):
+                    logger.warning(
+                        "Divergência: %d códigos WS vs %d movimentos do engine",
+                        len(sorted_codes), len(sorted_moves),
+                    )
+
+                # Encontra o índice do movimento pelo primeiro destino
+                move_idx = next(
+                    (i for i, m in enumerate(sorted_moves)
+                     if m.from_sq == leg_from and m.path[0] == leg_to),
+                    None,
+                )
+                if move_idx is None:
+                    raise RuntimeError(
+                        f"Leg {leg_idx + 1}: movimento {leg_from + 1}→{leg_to + 1} "
+                        f"não encontrado na lista legal"
+                    )
+                if move_idx >= len(sorted_codes):
+                    raise RuntimeError("Índice de movimento fora do range de códigos")
+                code = sorted_codes[move_idx]
+            else:
+                # Legs intermediárias: normalmente 1 único código (captura forçada).
+                # Se houver múltiplos, encontra pelo par (leg_from, leg_to) via code_key.
+                sorted_codes = sorted(valid_codes)
+                if len(sorted_codes) == 1:
+                    code = sorted_codes[0]
+                else:
+                    # Tenta casar pelo critério de ordenação
+                    sorted_keys = sorted(
+                        range(len(sorted_codes)),
+                        key=lambda i: 2 * leg_from + 288 * leg_to,
+                    )
+                    code = sorted_codes[0]  # fallback conservador
+                    logger.debug(
+                        "Leg %d: %d códigos disponíveis, usando primeiro",
+                        leg_idx + 1, len(sorted_codes),
+                    )
+
+            time_spent = random.randint(30, 80)
+            await page.evaluate(
+                """([tableId, code, timeSpent]) => {
+                    const ws = window._ws_state.ws;
+                    if (!ws || ws.readyState !== 1) throw new Error('WS não está aberto');
+                    ws.send(JSON.stringify({i: [92, tableId, 1, code, timeSpent]}));
+                }""",
+                [table_id, code, time_spent],
             )
+
+            if len(legs) == 1:
+                logger.info("Jogada WS: %s → code=%d (table=%d)", move, code, table_id)
+                self._last_sent_code = code
+            else:
+                logger.info(
+                    "Multi-jump leg %d/%d: %d→%d → code=%d (table=%d)",
+                    leg_idx + 1, len(legs), leg_from + 1, leg_to + 1, code, table_id,
+                )
+                if leg_idx == 0:
+                    self._last_sent_code = code
+
+    async def _wait_for_valid_codes(
+        self, page, wait_ms: int = 0
+    ) -> tuple[list[int], int | None]:
+        """Lê validCodes e tableId do estado WS, aguardando até wait_ms ms se vazio."""
+        if wait_ms > 0:
+            deadline = wait_ms / 1000
+            interval = 0.15
+            elapsed = 0.0
+            while elapsed < deadline:
+                await asyncio.sleep(interval)
+                elapsed += interval
+                try:
+                    state = await page.evaluate(
+                        "() => window._ws_state "
+                        "? {tableId: window._ws_state.tableId, "
+                        "   validCodes: window._ws_state.validCodes, "
+                        "   hasWs: !!window._ws_state.ws} : null"
+                    )
+                    codes = (state or {}).get("validCodes") or []
+                    if codes:
+                        return codes, (state or {}).get("tableId")
+                except Exception:
+                    pass
+            return [], None
 
         try:
-            move_idx = sorted_moves.index(move)
-        except ValueError:
-            # Fallback: procura por (from_sq, to_sq)
-            move_idx = next(
-                (i for i, m in enumerate(sorted_moves)
-                 if m.from_sq == move.from_sq and m.to_sq == move.to_sq),
-                None,
+            state = await page.evaluate(
+                "() => window._ws_state "
+                "? {tableId: window._ws_state.tableId, "
+                "   validCodes: window._ws_state.validCodes, "
+                "   hasWs: !!window._ws_state.ws} : null"
             )
-            if move_idx is None:
-                raise RuntimeError(f"Movimento {move} não encontrado na lista legal")
-
-        if move_idx >= len(sorted_codes):
-            raise RuntimeError("Índice de movimento fora do range de códigos")
-
-        code = sorted_codes[move_idx]
-        time_spent = random.randint(30, 80)  # ms simulando tempo de pensamento
-
-        await page.evaluate(
-            """([tableId, code, timeSpent]) => {
-                const ws = window._ws_state.ws;
-                if (!ws || ws.readyState !== 1) throw new Error('WS não está aberto');
-                ws.send(JSON.stringify({i: [92, tableId, 1, code, timeSpent]}));
-            }""",
-            [table_id, code, time_spent],
-        )
-        logger.info("Jogada WS: %s → code=%d (table=%d)", move, code, table_id)
+            if not state or not state.get("hasWs"):
+                raise RuntimeError("WebSocket não interceptado")
+            codes = state.get("validCodes") or []
+            table_id = state.get("tableId")
+            if not table_id:
+                raise RuntimeError("tableId não detectado")
+            return codes, table_id
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Erro ao ler estado WS: {exc}") from exc
 
     async def _execute_move_mouse(self, page, move: Move) -> None:
         """Executa a jogada clicando nas casas (fallback)."""
@@ -469,23 +589,33 @@ _JS_GET_SIDE = """
 
 _JS_WAIT_TURN = """
 (playerNum) => {
-    // PlayOK: o triângulo ativo é um div CSS com visibility:visible/hidden
-    // .tplext[0] = timer do #1, .tplext[1] = timer do #2
-    // playerNum: 1 ou 2
-
-    // Verifica se o jogo terminou (qualquer resultado visível)
+    // Verifica se o jogo terminou
     const gameOver = document.querySelector('.tresult, [class*="result"], [class*="gameover"]');
     if (gameOver && gameOver.offsetParent !== null) return true;
 
+    // Indicador primário: servidor enviou validCodes → é nossa vez
+    if (window._ws_state &&
+        Array.isArray(window._ws_state.validCodes) &&
+        window._ws_state.validCodes.length > 0) {
+        return true;
+    }
+
+    // Fallback CSS: triângulo ativo no timer do jogador
+    // .tplext[0] = timer do #1, .tplext[1] = timer do #2
     const timers = document.querySelectorAll('.tplext');
     const myTimer = timers[playerNum - 1];
     if (!myTimer) return false;
-
-    // O triângulo é o div com border-bottom dentro do .tplext
     const triangle = myTimer.querySelector('div[style*="border-bottom"]');
     if (!triangle) return false;
-
     return triangle.style.visibility !== 'hidden';
+}
+"""
+
+_JS_HAS_VALID_CODES = """
+() => {
+    if (!window._ws_state) return false;
+    return Array.isArray(window._ws_state.validCodes) &&
+           window._ws_state.validCodes.length > 0;
 }
 """
 
