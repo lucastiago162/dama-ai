@@ -50,13 +50,18 @@ def test_apply_simple_move():
 
 
 def test_apply_capture():
-    """Captura remove a peça do adversário."""
-    # Peão branco no sq 20, preto no sq 16, sq 12 livre
+    """Captura remove a peça do adversário e avança a peça."""
+    # Peão branco no sq20 (row=5,col=0), preto no sq16 (row=4,col=1), sq13 livre (destino NE)
     wm = 1 << 20
     bm = 1 << 16
     pos = Position(wm, bm, 0, 0, turn_white=True)
     moves = generate_moves(pos)
     captures = [m for m in moves if m.captures]
     assert captures
-    new_pos = pos.apply_move(captures[0])
+    cap = captures[0]
+    # Peça branca avança: destino deve ser sq13 (NE do NE), não sq20 (origem)
+    assert cap.to_sq == 13, f"Destino esperado sq13, obtido sq{cap.to_sq} — peça não avançou?"
+    new_pos = pos.apply_move(cap)
     assert not (new_pos.black_men & (1 << 16)), "Peão preto deveria ter sido capturado"
+    assert not (new_pos.white_men & (1 << 20)), "Peão branco deveria ter saído de sq20"
+    assert new_pos.white_men & (1 << 13), "Peão branco deveria estar em sq13"

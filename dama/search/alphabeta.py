@@ -133,7 +133,7 @@ class Searcher:
 
             # Late Move Reductions
             if (
-                move_idx >= 4
+                move_idx >= 6
                 and depth >= 3
                 and not move.captures
                 and not move.promotes

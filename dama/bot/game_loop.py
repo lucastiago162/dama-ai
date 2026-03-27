@@ -149,7 +149,7 @@ async def run(config: Config) -> None:
                 logger.info("Jogando: %s", move)
 
                 # Executa no tabuleiro
-                await adapter.execute_move(game_page, move)
+                await adapter.execute_move(game_page, move, search_pos=pos)
 
                 # Pequena pausa para o servidor processar
                 await asyncio.sleep(0.5)
