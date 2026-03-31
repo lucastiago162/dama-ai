@@ -160,24 +160,30 @@ class PlayOKAdapter(BoardAdapter):
         return self._current_pos
 
     async def _resync_from_canvas(self, page) -> None:
-        """Relê a posição do tabuleiro via pixels do canvas e reinicia o rastreamento WS."""
-        try:
-            # Pequeno delay para deixar animação de movimento terminar
-            await asyncio.sleep(0.3)
+        """Relê a posição do tabuleiro via pixels do canvas e reinicia o rastreamento WS.
+
+        Repete até 8 tentativas (cada uma com 0.5s de espera) para garantir que a
+        animação de captura do PlayOK terminou e as peças estão desenhadas no canvas.
+        """
+        _MAX_ATTEMPTS = 8
+        for attempt in range(_MAX_ATTEMPTS):
+            await asyncio.sleep(0.5)
             # Descarta bbox em cache — o canvas pode ter sido recriado após animação
             self._board_bbox = None
-            bbox = await self._get_board_bbox(page)
-            pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
-            if pixels:
-                pos = self._pixels_to_position(pixels)
-                if not pos.white_pieces and not pos.black_pieces:
-                    # Diagnóstico: mostra as 5 amostras com maior distância do verde
-                    top5 = sorted(pixels, key=lambda s: -s.get("dist", 0))[:5]
-                    logger.warning(
-                        "Resync canvas: TODAS as casas parecem vazias. "
-                        "Top-5 por distância do verde: %s",
-                        [(s["sq"]+1, s["r"], s["g"], s["b"], s.get("dist",0)) for s in top5],
-                    )
+            try:
+                bbox = await self._get_board_bbox(page)
+                pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
+            except Exception as exc:
+                logger.warning("Resync canvas tentativa %d/%d falhou: %s", attempt + 1, _MAX_ATTEMPTS, exc)
+                continue
+
+            if not pixels:
+                logger.warning("Resync canvas tentativa %d/%d: sem pixels", attempt + 1, _MAX_ATTEMPTS)
+                continue
+
+            pos = self._pixels_to_position(pixels)
+            if pos.white_pieces or pos.black_pieces:
+                # Peças detectadas — resync bem-sucedido
                 self._current_pos = pos
                 self._needs_canvas_resync = False
                 self._sync_failure_count = 0
@@ -188,12 +194,28 @@ class PlayOKAdapter(BoardAdapter):
                     )
                 except Exception:
                     pass
-                logger.info("Resync por canvas: wm=%d bm=%d wk=%d bk=%d",
-                            bin(pos.white_men).count('1'), bin(pos.black_men).count('1'),
-                            bin(pos.white_kings).count('1'), bin(pos.black_kings).count('1'))
-        except Exception as exc:
-            logger.warning("Falha no resync por canvas: %s", exc)
-            self._needs_canvas_resync = False  # evita loop infinito
+                logger.info(
+                    "Resync por canvas (tentativa %d): wm=%d bm=%d wk=%d bk=%d",
+                    attempt + 1,
+                    bin(pos.white_men).count('1'), bin(pos.black_men).count('1'),
+                    bin(pos.white_kings).count('1'), bin(pos.black_kings).count('1'),
+                )
+                return
+
+            # Canvas ainda vazio — animação ainda em andamento
+            top5 = sorted(pixels, key=lambda s: -s.get("dist", 0))[:5]
+            logger.warning(
+                "Resync canvas tentativa %d/%d: canvas ainda vazio (animação?). "
+                "Top-5: %s",
+                attempt + 1, _MAX_ATTEMPTS,
+                [(s["sq"]+1, s["r"], s["g"], s["b"], s.get("dist",0)) for s in top5],
+            )
+
+        # Todas as tentativas falharam
+        logger.warning(
+            "Resync canvas falhou após %d tentativas — posição não atualizada.", _MAX_ATTEMPTS
+        )
+        self._needs_canvas_resync = False  # evita loop infinito
 
     async def _sync_position_from_ws(self, page) -> None:
         """Aplica movimentos novos do histórico WS à posição atual."""
@@ -224,9 +246,22 @@ class PlayOKAdapter(BoardAdapter):
                 continue
 
             try:
+                pos_before = self._current_pos
                 self._apply_alg_move(alg)
                 self._sync_failure_count = 0
-                logger.debug("Aplicado WS: %s → pos hash=%d", alg, hash(self._current_pos))
+                pos_after = self._current_pos
+                logger.info(
+                    "WS oponente: %s | wm=%s bm=%s wk=%s bk=%s → wm=%s bm=%s wk=%s bk=%s",
+                    alg,
+                    [b+1 for b in range(32) if (1<<b) & pos_before.white_men],
+                    [b+1 for b in range(32) if (1<<b) & pos_before.black_men],
+                    [b+1 for b in range(32) if (1<<b) & pos_before.white_kings],
+                    [b+1 for b in range(32) if (1<<b) & pos_before.black_kings],
+                    [b+1 for b in range(32) if (1<<b) & pos_after.white_men],
+                    [b+1 for b in range(32) if (1<<b) & pos_after.black_men],
+                    [b+1 for b in range(32) if (1<<b) & pos_after.white_kings],
+                    [b+1 for b in range(32) if (1<<b) & pos_after.black_kings],
+                )
             except Exception as exc:
                 logger.warning("Não foi possível aplicar movimento WS %r: %s", alg, exc)
                 self._sync_failure_count += 1
@@ -299,8 +334,18 @@ class PlayOKAdapter(BoardAdapter):
 
                 if len(sorted_codes) != len(sorted_moves):
                     logger.warning(
-                        "Divergência: %d códigos WS vs %d movimentos do engine — forçando resync canvas",
+                        "Divergência: %d códigos WS vs %d movimentos do engine — forçando resync canvas\n"
+                        "  pos engine: wm=%s bm=%s wk=%s bk=%s turn=%s\n"
+                        "  movimentos engine: %s\n"
+                        "  códigos WS: %s",
                         len(sorted_codes), len(sorted_moves),
+                        [b+1 for b in range(32) if (1<<b) & ref_pos.white_men],
+                        [b+1 for b in range(32) if (1<<b) & ref_pos.black_men],
+                        [b+1 for b in range(32) if (1<<b) & ref_pos.white_kings],
+                        [b+1 for b in range(32) if (1<<b) & ref_pos.black_kings],
+                        "brancas" if ref_pos.turn_white else "pretas",
+                        [(m.from_sq+1, m.path[0]+1) for m in sorted_moves],
+                        sorted_codes,
                     )
                     await self._resync_from_canvas(page)
                     ref_pos = self._current_pos
@@ -900,67 +945,82 @@ _JS_FIND_BOARD_BBOX = """
 
 _JS_READ_PIXELS = """
 (bbox) => {
-    // Lê 5 amostras de pixel por casa escura (centro + 4 pontos radiais)
-    let canvas = null;
-    for (const c of document.querySelectorAll('canvas')) {
-        if (c.className.includes('noth') || c.closest('.bcont')) {
-            if (c.width > 300) { canvas = c; break; }
-        }
-    }
-    if (!canvas) {
-        // Fallback: maior canvas
-        let mx = 0;
-        for (const c of document.querySelectorAll('canvas')) {
-            if (c.width * c.height > mx) { mx = c.width*c.height; canvas = c; }
-        }
-    }
-    if (!canvas) return null;
+    // Lê 5 amostras de pixel por casa escura (centro + 4 pontos radiais).
+    // Tenta TODOS os canvases candidatos e usa o que tem a maior distância total do verde.
+    // Isso garante que peças sejam detectadas mesmo quando PlayOK usa dois canvases
+    // empilhados: um para o fundo (sempre verde) e outro para as peças.
+    const GR=87, GG=170, GB=106;
 
-    let ctx;
-    try { ctx = canvas.getContext('2d'); } catch(e) { return null; }
+    function readFromCanvas(canvas) {
+        let ctx;
+        try { ctx = canvas.getContext('2d'); } catch(e) { return null; }
+        if (!ctx) return null;
 
-    const W = canvas.width;
-    const H = canvas.height;
-    const scaleX = W / canvas.getBoundingClientRect().width;
-    const scaleY = H / canvas.getBoundingClientRect().height;
+        const W = canvas.width;
+        const H = canvas.height;
+        const canvasRect = canvas.getBoundingClientRect();
+        if (!canvasRect.width || !canvasRect.height) return null;
+        const scaleX = W / canvasRect.width;
+        const scaleY = H / canvasRect.height;
 
-    // Converte coordenadas de página → canvas
-    const canvasRect = canvas.getBoundingClientRect();
-    const bLeft  = (bbox.x - canvasRect.left - (window.scrollX||0)) * scaleX;
-    const bTop   = (bbox.y - canvasRect.top  - (window.scrollY||0)) * scaleY;
-    const sqSize = bbox.sq_size * scaleX;
+        const bLeft  = (bbox.x - canvasRect.left - (window.scrollX||0)) * scaleX;
+        const bTop   = (bbox.y - canvasRect.top  - (window.scrollY||0)) * scaleY;
+        const sqSize = bbox.sq_size * scaleX;
 
-    const samples = [];
-    for (let row = 0; row < 8; row++) {
-        for (let col = 0; col < 8; col++) {
-            const dark = (row%2===0) ? (col%2===1) : (col%2===0);
-            if (!dark) continue;
+        const samples = [];
+        for (let row = 0; row < 8; row++) {
+            for (let col = 0; col < 8; col++) {
+                const dark = (row%2===0) ? (col%2===1) : (col%2===0);
+                if (!dark) continue;
 
-            const sq = row*4 + Math.floor(col/2);
-            const cx = bLeft  + (col + 0.5) * sqSize;
-            const cy = bTop   + (row + 0.5) * sqSize;
-            const r30 = sqSize * 0.28;
+                const sq = row*4 + Math.floor(col/2);
+                const cx = bLeft  + (col + 0.5) * sqSize;
+                const cy = bTop   + (row + 0.5) * sqSize;
+                const r30 = sqSize * 0.28;
 
-            // 5 amostras: centro + cruz
-            const pts = [[cx,cy],[cx+r30,cy],[cx-r30,cy],[cx,cy+r30],[cx,cy-r30]];
-            const colors = pts.map(([px,py]) => {
-                const ix = Math.max(0,Math.min(W-1,Math.round(px)));
-                const iy = Math.max(0,Math.min(H-1,Math.round(py)));
-                const d  = ctx.getImageData(ix, iy, 1, 1).data;
-                return [d[0],d[1],d[2]];
-            });
+                const pts = [[cx,cy],[cx+r30,cy],[cx-r30,cy],[cx,cy+r30],[cx,cy-r30]];
+                const colors = pts.map(([px,py]) => {
+                    const ix = Math.max(0, Math.min(W-1, Math.round(px)));
+                    const iy = Math.max(0, Math.min(H-1, Math.round(py)));
+                    const d  = ctx.getImageData(ix, iy, 1, 1).data;
+                    return [d[0], d[1], d[2]];
+                });
 
-            // Usa a amostra com maior distância do verde (mais provável ser peça)
-            const GR=87,GG=170,GB=106;
-            let bestR=colors[0][0], bestG=colors[0][1], bestB=colors[0][2], bestDist=0;
-            for (const [r,g,b] of colors) {
-                const dist = Math.sqrt((r-GR)**2+(g-GG)**2+(b-GB)**2);
-                if (dist > bestDist) { bestDist=dist; bestR=r; bestG=g; bestB=b; }
+                let bestR=colors[0][0], bestG=colors[0][1], bestB=colors[0][2], bestDist=0;
+                for (const [r,g,b] of colors) {
+                    const dist = Math.sqrt((r-GR)**2+(g-GG)**2+(b-GB)**2);
+                    if (dist > bestDist) { bestDist=dist; bestR=r; bestG=g; bestB=b; }
+                }
+                samples.push({ sq, row, col, r: bestR, g: bestG, b: bestB, dist: Math.round(bestDist) });
             }
-
-            samples.push({ sq, row, col, r: bestR, g: bestG, b: bestB, dist: Math.round(bestDist) });
         }
+        return samples;
     }
-    return samples;
+
+    // Coleta todos os canvases candidatos (dentro de .bcont ou com class noth, >300px)
+    const candidates = [];
+    for (const c of document.querySelectorAll('canvas')) {
+        if ((c.className.includes('noth') || c.closest('.bcont')) && c.width > 300)
+            candidates.push(c);
+    }
+    if (candidates.length === 0) {
+        // Fallback: maior canvas da página
+        let mx = 0, best = null;
+        for (const c of document.querySelectorAll('canvas'))
+            if (c.width * c.height > mx) { mx = c.width*c.height; best = c; }
+        if (best) candidates.push(best);
+    }
+    if (candidates.length === 0) return null;
+
+    // Tenta cada canvas; usa o que tem maior soma de distâncias do verde (mais peças visíveis)
+    let bestSamples = null;
+    let bestTotalDist = -1;
+    for (const c of candidates) {
+        const s = readFromCanvas(c);
+        if (!s) continue;
+        const total = s.reduce((acc, p) => acc + p.dist, 0);
+        if (total > bestTotalDist) { bestTotalDist = total; bestSamples = s; }
+    }
+    return bestSamples;
 }
 """
