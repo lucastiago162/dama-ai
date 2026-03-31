@@ -22,8 +22,8 @@ def generate_moves(pos: Position) -> list[Move]:
     """Retorna todas as jogadas legais. Capturas têm prioridade e devem ser máximas."""
     captures = _generate_captures(pos)
     if captures:
-        max_len = max(bin(m.captures).count("1") for m in captures)
-        return [m for m in captures if bin(m.captures).count("1") == max_len]
+        max_len = max(m.captures.bit_count() for m in captures)
+        return [m for m in captures if m.captures.bit_count() == max_len]
     return _generate_simple(pos)
 
 

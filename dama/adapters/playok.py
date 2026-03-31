@@ -24,11 +24,18 @@ from playwright._impl._errors import TargetClosedError
 
 from .base import BoardAdapter
 from .registry import register
+
+
 from ..engine.bitboard import RAY_NE, RAY_NW, RAY_SE, RAY_SW, WHITE_PROMOTION_MASK, BLACK_PROMOTION_MASK
 from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
 
 logger = logging.getLogger(__name__)
+
+
+class PositionDriftError(RuntimeError):
+    """Posição do engine divergiu do servidor — resync feito, game loop deve rebuscar."""
+
 
 # ---------------------------------------------------------------------------
 # Cores calibradas (RGB) para o PlayOK
@@ -155,10 +162,22 @@ class PlayOKAdapter(BoardAdapter):
     async def _resync_from_canvas(self, page) -> None:
         """Relê a posição do tabuleiro via pixels do canvas e reinicia o rastreamento WS."""
         try:
+            # Pequeno delay para deixar animação de movimento terminar
+            await asyncio.sleep(0.3)
+            # Descarta bbox em cache — o canvas pode ter sido recriado após animação
+            self._board_bbox = None
             bbox = await self._get_board_bbox(page)
             pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
             if pixels:
                 pos = self._pixels_to_position(pixels)
+                if not pos.white_pieces and not pos.black_pieces:
+                    # Diagnóstico: mostra as 5 amostras com maior distância do verde
+                    top5 = sorted(pixels, key=lambda s: -s.get("dist", 0))[:5]
+                    logger.warning(
+                        "Resync canvas: TODAS as casas parecem vazias. "
+                        "Top-5 por distância do verde: %s",
+                        [(s["sq"]+1, s["r"], s["g"], s["b"], s.get("dist",0)) for s in top5],
+                    )
                 self._current_pos = pos
                 self._needs_canvas_resync = False
                 self._sync_failure_count = 0
@@ -224,6 +243,11 @@ class PlayOKAdapter(BoardAdapter):
         """Executa a jogada via WebSocket (sem mouse)."""
         try:
             await self._execute_move_ws(page, move, search_pos=search_pos)
+        except PositionDriftError:
+            # Posição divergiu: resync já feito dentro de _execute_move_ws.
+            # NÃO aplica o lance (que era inválido), NÃO tenta mouse.
+            # O game loop vai capturar esta exceção, ler a posição correta e rebuscar.
+            raise
         except Exception as exc:
             logger.warning("WS falhou (%s), tentando mouse...", exc)
             await self._execute_move_mouse(page, move)
@@ -275,9 +299,18 @@ class PlayOKAdapter(BoardAdapter):
 
                 if len(sorted_codes) != len(sorted_moves):
                     logger.warning(
-                        "Divergência: %d códigos WS vs %d movimentos do engine",
+                        "Divergência: %d códigos WS vs %d movimentos do engine — forçando resync canvas",
                         len(sorted_codes), len(sorted_moves),
                     )
+                    await self._resync_from_canvas(page)
+                    ref_pos = self._current_pos
+                    legal_moves = generate_moves(ref_pos)
+                    sorted_moves = sorted(legal_moves, key=code_key)
+                    if len(sorted_codes) != len(sorted_moves):
+                        raise PositionDriftError(
+                            f"Divergência persistente após resync: {len(sorted_codes)} WS vs "
+                            f"{len(sorted_moves)} engine"
+                        )
 
                 # Encontra o índice do movimento pelo primeiro destino
                 move_idx = next(
@@ -286,9 +319,14 @@ class PlayOKAdapter(BoardAdapter):
                     None,
                 )
                 if move_idx is None:
-                    raise RuntimeError(
-                        f"Leg {leg_idx + 1}: movimento {leg_from + 1}→{leg_to + 1} "
-                        f"não encontrado na lista legal"
+                    logger.warning(
+                        "Lance %d→%d não encontrado — forçando resync e rebuscando",
+                        leg_from + 1, leg_to + 1,
+                    )
+                    await self._resync_from_canvas(page)
+                    raise PositionDriftError(
+                        f"Lance {leg_from + 1}→{leg_to + 1} não está nos movimentos legais. "
+                        f"Disponíveis: {[(m.from_sq+1, m.path[0]+1) for m in sorted_moves]}"
                     )
                 if move_idx >= len(sorted_codes):
                     raise RuntimeError("Índice de movimento fora do range de códigos")

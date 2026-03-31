@@ -9,9 +9,11 @@ import logging
 from playwright._impl._errors import TargetClosedError
 
 from ..adapters import get_adapter
+from ..adapters.playok import PositionDriftError
 from ..browser.driver import create_browser
 from ..engine.position import Position
 from ..search.alphabeta import Searcher
+from ..search.tablebase import get_tablebase
 from ..search.tt import TranspositionTable
 from .config import Config
 
@@ -98,7 +100,8 @@ async def _wait_for_start_button(page, timeout_s: int = 60) -> bool:
 
 async def run(config: Config) -> None:
     tt = TranspositionTable(size_mb=config.tt_size_mb)
-    searcher = Searcher(tt)
+    tb = get_tablebase()    # carrega do disco ou gera (primeira vez: ~80s)
+    searcher = Searcher(tt, tablebase=tb)
 
     async with create_browser(headless=config.headless) as main_page:
         logger.info("Navegando para %s", config.url)
@@ -140,6 +143,8 @@ async def run(config: Config) -> None:
             config.move_time_ms,
         )
 
+        _empty_pos_count = 0  # retentativas consecutivas de posição vazia
+
         while True:
             try:
                 # Verifica se a página ainda está aberta
@@ -158,6 +163,7 @@ async def run(config: Config) -> None:
                     # Aguarda o tabuleiro reaparecer após clicar em "início"
                     await asyncio.sleep(2)
                     side_white = await adapter.get_side(game_page)
+                    _empty_pos_count = 0
                     logger.info(
                         "Nova partida | peças=%s (#%d)",
                         "brancas/cinzas" if side_white else "vermelhas",
@@ -180,10 +186,26 @@ async def run(config: Config) -> None:
                 # Lê a posição
                 pos = await adapter.read_position(game_page)
 
-                # Tabuleiro vazio = jogo encerrado ou posição inválida
+                # Tabuleiro vazio = falha de leitura ou fim de jogo
                 if not pos.white_pieces and not pos.black_pieces:
-                    logger.warning("Posição vazia detectada — possível fim de jogo.")
-                    continue
+                    _empty_pos_count += 1
+                    if _empty_pos_count <= 3:
+                        logger.warning(
+                            "Posição vazia detectada (%d/3) — forçando resync canvas.",
+                            _empty_pos_count,
+                        )
+                        # Força releitura do canvas na próxima chamada de read_position
+                        if hasattr(adapter, "_needs_canvas_resync"):
+                            adapter._needs_canvas_resync = True
+                        await asyncio.sleep(0.5)
+                        continue
+                    else:
+                        logger.warning("Posição vazia persistente — possível fim de jogo.")
+                        _empty_pos_count = 0
+                        await asyncio.sleep(1)
+                        continue
+
+                _empty_pos_count = 0  # posição válida lida com sucesso
 
                 # Força a vez correta
                 if side_white != pos.turn_white:
@@ -195,10 +217,10 @@ async def run(config: Config) -> None:
 
                 logger.info(
                     "Posição: wm=%d bm=%d wk=%d bk=%d",
-                    bin(pos.white_men).count('1'),
-                    bin(pos.black_men).count('1'),
-                    bin(pos.white_kings).count('1'),
-                    bin(pos.black_kings).count('1'),
+                    pos.white_men.bit_count(),
+                    pos.black_men.bit_count(),
+                    pos.white_kings.bit_count(),
+                    pos.black_kings.bit_count(),
                 )
 
                 # Calcula melhor jogada
@@ -214,6 +236,9 @@ async def run(config: Config) -> None:
                 # Aguarda a vez do oponente E depois a nossa vez de volta
                 await adapter.wait_for_our_turn(game_page, after_move=True)
 
+            except PositionDriftError as e:
+                logger.warning("Resync feito — rebuscando posição: %s", e)
+                continue
             except TargetClosedError:
                 logger.info("Jogo encerrado (conexão perdida ou aba fechada).")
                 break

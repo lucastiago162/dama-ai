@@ -11,6 +11,7 @@ from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
 from .evaluate import evaluate, _WHITE_PST, _BLACK_PST, SUPER_CENTER_MASK
 from .opening_book import OpeningBook
+from .tablebase import Tablebase, WIN as TB_WIN, LOSS as TB_LOSS, DRAW as TB_DRAW
 from .timer import Timer
 from .tt import EXACT, LOWER_BOUND, UPPER_BOUND, TranspositionTable
 
@@ -38,24 +39,32 @@ class SearchTimeout(Exception):
 
 
 class Searcher:
-    def __init__(self, tt: TranspositionTable) -> None:
+    def __init__(self, tt: TranspositionTable, tablebase: Tablebase | None = None) -> None:
         self.tt = tt
         self._killers: list[list[Move | None]] = [[None, None] for _ in range(MAX_DEPTH + 1)]
         self._history: dict[tuple[int, int], int] = {}
         self._nodes = 0
         self._book = OpeningBook()
+        self._tb: Tablebase | None = tablebase
 
     def search(self, pos: Position, time_limit_ms: int) -> Move:
         """Iterative deepening com Aspiration Windows e controle de tempo."""
         # Consulta livro de abertura primeiro (resposta instantânea)
         book_move = self._book.lookup(pos)
         if book_move is not None:
-            logger.info("Livro de abertura: %s", book_move)
-            return book_move
+            legal = generate_moves(pos)
+            if book_move in legal:
+                logger.info("Livro de abertura: %s", book_move)
+                return book_move
+            else:
+                logger.warning(
+                    "Lance do livro %s não é legal nesta posição (hash=%d) — ignorando",
+                    book_move, pos._hash,
+                )
         # Extensão de tempo no endgame
         total_pieces = (
-            bin(pos.white_men).count('1') + bin(pos.black_men).count('1') +
-            bin(pos.white_kings).count('1') + bin(pos.black_kings).count('1')
+            pos.white_men.bit_count() + pos.black_men.bit_count() +
+            pos.white_kings.bit_count() + pos.black_kings.bit_count()
         )
         if total_pieces <= 6:
             time_limit_ms = int(time_limit_ms * 2.0)
@@ -147,6 +156,17 @@ class Searcher:
 
         self._nodes += 1
 
+        # Sonda tablebase de finais (resposta perfeita para damas com poucas peças)
+        if self._tb is not None:
+            tb_result = self._tb.probe(pos)
+            if tb_result is not None:
+                if tb_result == TB_WIN:
+                    return INF - ply    # vitória garantida: pontuação alta
+                if tb_result == TB_LOSS:
+                    return -INF + ply   # derrota garantida: pontuação baixa
+                # DRAW: retorna 0 (empate)
+                return 0
+
         # Verifica TT
         key = pos._hash
         tt_entry = self.tt.probe(key)
@@ -175,8 +195,8 @@ class Searcher:
             return self._quiesce(pos, alpha, beta, ply, timer)
 
         total_pieces = (
-            bin(pos.white_men).count('1') + bin(pos.black_men).count('1') +
-            bin(pos.white_kings).count('1') + bin(pos.black_kings).count('1')
+            pos.white_men.bit_count() + pos.black_men.bit_count() +
+            pos.white_kings.bit_count() + pos.black_kings.bit_count()
         )
         has_captures = any(m.captures for m in moves)
 
@@ -298,7 +318,7 @@ class Searcher:
             if tt_move and m == tt_move:
                 return -1_000_000
             if m.captures:
-                return -100_000 - bin(m.captures).count("1") * 1000
+                return -100_000 - m.captures.bit_count() * 1000
             if m.promotes:
                 return -75_000
             killers = self._killers[min(ply, MAX_DEPTH)]

@@ -118,7 +118,7 @@ RAYS: list[list[int]] = [RAY_NE, RAY_NW, RAY_SE, RAY_SW]
 # ---------------------------------------------------------------------------
 
 def popcount(x: int) -> int:
-    return bin(x).count("1")
+    return x.bit_count()  # Python 3.10+ — ~10× mais rápido que bin().count()
 
 
 def lsb(x: int) -> int:
