@@ -159,63 +159,86 @@ class PlayOKAdapter(BoardAdapter):
             await self._sync_position_from_ws(page)
         return self._current_pos
 
-    async def _resync_from_canvas(self, page) -> None:
-        """Relê a posição do tabuleiro via pixels do canvas e reinicia o rastreamento WS.
+    @staticmethod
+    def _filter_growing_notation(entries: list) -> list:
+        """Remove legs intermediários de multi-jumps com notação crescente do PlayOK.
 
-        Repete até 8 tentativas (cada uma com 0.5s de espera) para garantir que a
-        animação de captura do PlayOK terminou e as peças estão desenhadas no canvas.
+        O PlayOK ecoa capturas múltiplas leg a leg com notação acumulativa:
+          leg1 = "d4xb6"        (peça saiu de d4, pousou em b6)
+          leg2 = "d4xb6xd8"    (continuação: d4→b6→d8, path completo)
+
+        Manter os dois causa falha no replay: ao aplicar leg1 a peça sai de d4,
+        e leg2 tenta começar de d4 (agora vazio). Solução: se o próximo entry do
+        mesmo player tem alg que começa com o alg atual (prefixo), o atual é um
+        leg intermediário — descartamos ele e ficamos com o completo.
         """
-        _MAX_ATTEMPTS = 8
-        for attempt in range(_MAX_ATTEMPTS):
-            await asyncio.sleep(0.5)
-            # Descarta bbox em cache — o canvas pode ter sido recriado após animação
-            self._board_bbox = None
-            try:
-                bbox = await self._get_board_bbox(page)
-                pixels = await page.evaluate(_JS_READ_PIXELS, bbox)
-            except Exception as exc:
-                logger.warning("Resync canvas tentativa %d/%d falhou: %s", attempt + 1, _MAX_ATTEMPTS, exc)
+        result = []
+        for i, entry in enumerate(entries):
+            alg = entry.get("alg", "")
+            next_entry = entries[i + 1] if i + 1 < len(entries) else None
+            if (
+                next_entry is not None
+                and next_entry.get("player") == entry.get("player")
+                and next_entry.get("alg", "").startswith(alg)
+                and len(next_entry.get("alg", "")) > len(alg)
+            ):
+                # Este é um leg intermediário — o próximo tem o path completo
+                logger.debug("Notação crescente: descartando leg parcial '%s'", alg)
                 continue
+            result.append(entry)
+        return result
 
-            if not pixels:
-                logger.warning("Resync canvas tentativa %d/%d: sem pixels", attempt + 1, _MAX_ATTEMPTS)
-                continue
+    async def _resync_from_canvas(self, page) -> None:
+        """Reconstrói a posição fazendo replay completo do histórico WS desde a posição inicial.
 
-            pos = self._pixels_to_position(pixels)
-            if pos.white_pieces or pos.black_pieces:
-                # Peças detectadas — resync bem-sucedido
-                self._current_pos = pos
-                self._needs_canvas_resync = False
-                self._sync_failure_count = 0
-                # Reinicia o contador para ignorar histórico antigo
-                try:
-                    self._applied_move_count = await page.evaluate(
-                        "() => window._ws_state ? window._ws_state.moveHistory.length : 0"
-                    )
-                except Exception:
-                    pass
-                logger.info(
-                    "Resync por canvas (tentativa %d): wm=%d bm=%d wk=%d bk=%d",
-                    attempt + 1,
-                    bin(pos.white_men).count('1'), bin(pos.black_men).count('1'),
-                    bin(pos.white_kings).count('1'), bin(pos.black_kings).count('1'),
-                )
-                return
-
-            # Canvas ainda vazio — animação ainda em andamento
-            top5 = sorted(pixels, key=lambda s: -s.get("dist", 0))[:5]
-            logger.warning(
-                "Resync canvas tentativa %d/%d: canvas ainda vazio (animação?). "
-                "Top-5: %s",
-                attempt + 1, _MAX_ATTEMPTS,
-                [(s["sq"]+1, s["r"], s["g"], s["b"], s.get("dist",0)) for s in top5],
+        O canvas do PlayOK sempre retorna fundo verde (as peças são renderizadas em outra
+        camada ou como elementos DOM), portanto não é possível lê-lo de forma confiável.
+        A estratégia correta é: pegar o moveHistory completo do WS e replay todos os
+        lances a partir de Position.initial(), garantindo consistência perfeita.
+        """
+        try:
+            history = await page.evaluate(
+                "() => window._ws_state ? window._ws_state.moveHistory : []"
             )
+        except Exception as exc:
+            logger.warning("Resync WS: falha ao ler moveHistory: %s", exc)
+            self._needs_canvas_resync = False
+            return
 
-        # Todas as tentativas falharam
-        logger.warning(
-            "Resync canvas falhou após %d tentativas — posição não atualizada.", _MAX_ATTEMPTS
+        if not history:
+            logger.warning("Resync WS: moveHistory vazio — mantendo posição atual")
+            self._needs_canvas_resync = False
+            return
+
+        # Remove legs intermediários de notação crescente antes do replay
+        filtered = self._filter_growing_notation(history)
+
+        # Replay desde o início
+        self._current_pos = Position.initial()
+        replayed = 0
+        for entry in filtered:
+            alg = entry.get("alg", "")
+            if not alg:
+                continue
+            try:
+                self._apply_alg_move(alg)
+                replayed += 1
+            except Exception as exc:
+                logger.warning("Resync WS: falha ao aplicar '%s' (lance %d): %s", alg, replayed + 1, exc)
+                break
+
+        self._applied_move_count = len(history)
+        self._needs_canvas_resync = False
+        self._sync_failure_count = 0
+        pos = self._current_pos
+        logger.info(
+            "Resync por replay WS (%d/%d lances, %d filtrados): wm=%s bm=%s wk=%s bk=%s",
+            replayed, len(history), len(history) - len(filtered),
+            [b + 1 for b in range(32) if (1 << b) & pos.white_men],
+            [b + 1 for b in range(32) if (1 << b) & pos.black_men],
+            [b + 1 for b in range(32) if (1 << b) & pos.white_kings],
+            [b + 1 for b in range(32) if (1 << b) & pos.black_kings],
         )
-        self._needs_canvas_resync = False  # evita loop infinito
 
     async def _sync_position_from_ws(self, page) -> None:
         """Aplica movimentos novos do histórico WS à posição atual."""
@@ -227,23 +250,36 @@ class PlayOKAdapter(BoardAdapter):
         if not history:
             return
 
-        new_moves = history[self._applied_move_count:]
-        for entry in new_moves:
+        raw_new = history[self._applied_move_count:]
+        for i, entry in enumerate(raw_new):
             alg = entry.get("alg", "")
             entry_code = entry.get("code")
 
-            # Pula ecos do nosso próprio lance (1 eco por leg de multi-jump)
-            if self._expect_own_echo and (
-                entry_code == self._last_sent_code
-                or entry.get("player") == self._player_num
+            # Pula legs intermediários de notação crescente:
+            # se o próximo entry do mesmo player tem alg que começa com este (prefixo),
+            # este é um leg parcial — o próximo tem o path completo.
+            next_entry = raw_new[i + 1] if i + 1 < len(raw_new) else None
+            if (
+                next_entry is not None
+                and next_entry.get("player") == entry.get("player")
+                and next_entry.get("alg", "").startswith(alg)
+                and len(next_entry.get("alg", "")) > len(alg)
             ):
-                self._own_echo_remaining -= 1
-                if self._own_echo_remaining <= 0:
+                logger.debug("Leg intermediário ignorado no sync: '%s'", alg)
+                self._applied_move_count += 1
+                continue
+
+            # Pula ecos do nosso próprio lance.
+            # Enquanto player for nosso, pulamos; ao chegar o oponente, encerramos o skip.
+            if self._expect_own_echo:
+                if entry.get("player") == self._player_num:
+                    self._applied_move_count += 1
+                    logger.debug("Eco do nosso lance pulado: %s", alg)
+                    continue
+                else:
+                    # Primeiro lance do oponente após nosso eco — encerra o skip
                     self._expect_own_echo = False
                     self._own_echo_remaining = 0
-                self._applied_move_count += 1
-                logger.debug("Eco do nosso lance pulado: %s", alg)
-                continue
 
             try:
                 pos_before = self._current_pos
@@ -663,22 +699,30 @@ class PlayOKAdapter(BoardAdapter):
 def _find_piece_between(occupied: int, sq1: int, sq2: int) -> int:
     """Retorna bitmask da primeira peça ocupada no diagonal entre sq1 e sq2 (exclusive).
 
-    Usado para encontrar peças capturadas em notações de captura de dama,
-    onde as casas intermediárias são destinos de aterrissagem, não peças capturadas.
+    Caminha passo a passo do sq1 em direção ao sq2 pela diagonal, verificando
+    cada casa intermediária em ordem. Isso garante que a peça MAIS PRÓXIMA de sq1
+    seja encontrada primeiro, independente do valor do bit.
     """
-    bit2 = 1 << sq2
-    for ray in (RAY_NE, RAY_NW, RAY_SE, RAY_SW):
-        r = ray[sq1]
-        if not (r & bit2):
-            continue  # sq2 não está neste raio a partir de sq1
-        rem = r
-        while rem:
-            b = rem & -rem
-            rem ^= b
-            if b == bit2:
-                break  # chegou em sq2 sem encontrar peça — captura sem peça no caminho
-            if b & occupied:
-                return b  # primeira peça entre sq1 e sq2
+    def sq_to_rc(sq: int):
+        row = sq // 4
+        col_idx = sq % 4
+        col = col_idx * 2 + 1 if row % 2 == 0 else col_idx * 2
+        return row, col
+
+    r1, c1 = sq_to_rc(sq1)
+    r2, c2 = sq_to_rc(sq2)
+    dr = 1 if r2 > r1 else -1
+    dc = 1 if c2 > c1 else -1
+    r, c = r1 + dr, c1 + dc
+    while (r, c) != (r2, c2):
+        col_idx = (c - 1) // 2 if r % 2 == 0 else c // 2
+        if 0 <= r < 8 and 0 <= col_idx < 4:
+            sq = r * 4 + col_idx
+            bit = 1 << sq
+            if bit & occupied:
+                return bit
+        r += dr
+        c += dc
     return 0
 
 
