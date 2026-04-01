@@ -169,7 +169,7 @@ def make_dashboard(cfg: TrainingConfig, device: str):
                 trend = f"[green]↓ {abs(diff)*100:.1f}pp[/green]" if diff < 0 else f"[red]↑ {abs(diff)*100:.1f}pp[/red]"
             console.print(
                 f"  Erro atual: [bold]{last:.1f}%[/bold]  {trend}  "
-                f"[dim]melhor: {best:.1f}%[/dim]"
+                f"[dim]melhor até agora: {best:.1f}%[/dim]"
             )
 
         console.print()
