@@ -19,6 +19,44 @@ from .config import Config
 
 logger = logging.getLogger(__name__)
 
+
+def _build_searcher(config: Config):
+    """Cria o motor de busca conforme a configuração.
+
+    use_nn=True  → MCTSSearcher com NNEvaluator (rede neural)
+    use_nn=False → Searcher alfa-beta clássico
+    """
+    if config.use_nn:
+        from pathlib import Path
+        from ..neural.nn_evaluator import NNEvaluator
+        from ..search.mcts_searcher import MCTSSearcher
+
+        model_path = Path(config.nn_model_path)
+        if not model_path.exists():
+            logger.warning(
+                "Modelo NN não encontrado em %s — usando alfa-beta clássico.",
+                model_path,
+            )
+        else:
+            evaluator = NNEvaluator.from_checkpoint(model_path, device=config.nn_device)
+            tb = get_tablebase()
+            searcher = MCTSSearcher(
+                evaluator=evaluator,
+                tablebase=tb,
+                c_puct=1.5,
+                add_noise=False,
+                temperature=0.0,
+            )
+            logger.info("Motor: MCTSSearcher + NNEvaluator (%s)", model_path)
+            return searcher
+
+    # Alfa-beta clássico (padrão ou fallback)
+    tt = TranspositionTable(size_mb=config.tt_size_mb)
+    tb = get_tablebase()
+    logger.info("Motor: Searcher alfa-beta clássico")
+    return Searcher(tt, tablebase=tb)
+
+
 _JS_GAME_OVER = """
 () => {
     // PlayOK: jogo encerrado tem o botão "início" (butnewgame) visível
@@ -99,9 +137,7 @@ async def _wait_for_start_button(page, timeout_s: int = 60) -> bool:
 
 
 async def run(config: Config) -> None:
-    tt = TranspositionTable(size_mb=config.tt_size_mb)
-    tb = get_tablebase()    # carrega do disco ou gera (primeira vez: ~80s)
-    searcher = Searcher(tt, tablebase=tb)
+    searcher = _build_searcher(config)
 
     async with create_browser(headless=config.headless) as main_page:
         logger.info("Navegando para %s", config.url)
