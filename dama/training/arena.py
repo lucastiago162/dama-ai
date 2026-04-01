@@ -84,12 +84,19 @@ class Arena:
         self.min_win_rate = min_win_rate
         self.max_moves = max_moves
 
-    def compare(self, challenger: Any, champion: Any) -> ArenaResult:
+    def compare(
+        self,
+        challenger: Any,
+        champion: Any,
+        on_game: callable | None = None,
+    ) -> ArenaResult:
         """Joga n_games partidas e retorna o resultado.
 
         Args:
             challenger : novo modelo (Evaluator)
             champion   : modelo atual (Evaluator)
+            on_game    : callback chamado após cada partida com dict:
+                         {game, total, side, outcome, result}
 
         Returns:
             ArenaResult com estatísticas e flag de promoção
@@ -101,19 +108,23 @@ class Arena:
         for i in range(half):
             outcome = self._play_game(white_eval=challenger, black_eval=champion)
             self._record(result, outcome, challenger_is_white=True)
-            logger.info(
-                "Partida %d/%d (challenger=brancas): outcome=%.1f",
-                i + 1, self.n_games, outcome,
-            )
+            logger.info("Partida %d/%d (challenger=brancas): outcome=%.1f",
+                        i + 1, self.n_games, outcome)
+            if on_game:
+                on_game({"game": i + 1, "total": self.n_games,
+                         "side": "brancas", "outcome": outcome,
+                         "result": result, "min_win_rate": self.min_win_rate})
 
         # Outra metade: challenger=pretas, champion=brancas
         for i in range(self.n_games - half):
             outcome = self._play_game(white_eval=champion, black_eval=challenger)
             self._record(result, outcome, challenger_is_white=False)
-            logger.info(
-                "Partida %d/%d (challenger=pretas): outcome=%.1f",
-                half + i + 1, self.n_games, outcome,
-            )
+            logger.info("Partida %d/%d (challenger=pretas): outcome=%.1f",
+                        half + i + 1, self.n_games, outcome)
+            if on_game:
+                on_game({"game": half + i + 1, "total": self.n_games,
+                         "side": "pretas", "outcome": outcome,
+                         "result": result, "min_win_rate": self.min_win_rate})
 
         result.promoted = result.win_rate >= self.min_win_rate
         logger.info("%s", result)
