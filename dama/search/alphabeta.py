@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 
 from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
-from .evaluate import evaluate, _WHITE_PST, _BLACK_PST, SUPER_CENTER_MASK
+from .evaluate import _WHITE_PST, _BLACK_PST, SUPER_CENTER_MASK
+from .evaluator import Evaluator, HeuristicEvaluator
 from .opening_book import OpeningBook
 from .tablebase import Tablebase, WIN as TB_WIN, LOSS as TB_LOSS, DRAW as TB_DRAW
 from .timer import Timer
@@ -39,13 +40,19 @@ class SearchTimeout(Exception):
 
 
 class Searcher:
-    def __init__(self, tt: TranspositionTable, tablebase: Tablebase | None = None) -> None:
+    def __init__(
+        self,
+        tt: TranspositionTable,
+        tablebase: Tablebase | None = None,
+        evaluator: Evaluator | None = None,
+    ) -> None:
         self.tt = tt
         self._killers: list[list[Move | None]] = [[None, None] for _ in range(MAX_DEPTH + 1)]
         self._history: dict[tuple[int, int], int] = {}
         self._nodes = 0
         self._book = OpeningBook()
         self._tb: Tablebase | None = tablebase
+        self._evaluator: Evaluator = evaluator if evaluator is not None else HeuristicEvaluator()
 
     def search(self, pos: Position, time_limit_ms: int) -> Move:
         """Iterative deepening com Aspiration Windows e controle de tempo."""
@@ -219,7 +226,7 @@ class Searcher:
 
         # ---- Futility Pruning ----
         if depth <= 2 and not has_captures:
-            raw = evaluate(pos)
+            raw = self._evaluator.evaluate(pos)
             static_eval = raw if pos.turn_white else -raw
             margin = _FUTILITY_MARGIN.get(depth, 0)
             if static_eval + margin <= alpha:
@@ -279,7 +286,7 @@ class Searcher:
         if timer.is_expired():
             raise SearchTimeout
 
-        raw = evaluate(pos)
+        raw = self._evaluator.evaluate(pos)
         score = raw if pos.turn_white else -raw
 
         if score >= beta:
