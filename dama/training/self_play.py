@@ -129,6 +129,10 @@ def play_one_game(
 
 def _worker(args: tuple) -> GameResult:
     """Função de worker para multiprocessing."""
+    import torch
+    # Cada worker usa 1 thread PyTorch — evita contenção entre processos paralelos
+    torch.set_num_threads(1)
+
     checkpoint_path, ms_per_move, c_puct = args
     if checkpoint_path is not None:
         evaluator = NNEvaluator.from_checkpoint(checkpoint_path)
