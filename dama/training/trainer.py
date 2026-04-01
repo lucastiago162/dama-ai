@@ -71,11 +71,18 @@ class Trainer:
     # Loop principal
     # ------------------------------------------------------------------
 
-    def train(self, n_iterations: int | None = None) -> None:
+    def train(
+        self,
+        n_iterations: int | None = None,
+        on_iteration: callable | None = None,
+    ) -> None:
         """Executa o loop de treinamento.
 
         Args:
-            n_iterations : quantas iterações rodar (None = cfg.n_iterations)
+            n_iterations  : quantas iterações rodar (None = cfg.n_iterations)
+            on_iteration  : callback chamado ao fim de cada iteração com um dict:
+                            {iter, total, loss, lr, buffer, elapsed,
+                             wins_white, wins_black, draws}
         """
         total = n_iterations or self.cfg.n_iterations
         logger.info(
@@ -88,7 +95,10 @@ class Trainer:
             t0 = time.time()
 
             # 1. Self-play
-            self._run_self_play()
+            stats = self._run_self_play()
+
+            elapsed = time.time() - t0
+            avg_loss = None
 
             # 2. Treinamento da rede
             if len(self._buffer) >= self.cfg.min_buffer_size:
@@ -96,12 +106,12 @@ class Trainer:
                 self._loss_history.append(avg_loss)
                 self._scheduler.step()
                 logger.info(
-                    "Iter %d/%d | loss=%.5f | lr=%.6f | buffer=%d | %.1fs",
+                    "Iter %d/%d | erro=%.1f%% | lr=%.6f | buffer=%d | %.1fs",
                     self._iteration, self._iteration + total - 1,
-                    avg_loss,
+                    avg_loss * 100,
                     self._scheduler.get_last_lr()[0],
                     len(self._buffer),
-                    time.time() - t0,
+                    elapsed,
                 )
             else:
                 logger.info(
@@ -109,7 +119,21 @@ class Trainer:
                     self._iteration, len(self._buffer), self.cfg.min_buffer_size,
                 )
 
-            # 3. Checkpoint
+            # 3. Callback do dashboard
+            if on_iteration is not None:
+                on_iteration({
+                    "iter":        self._iteration,
+                    "total":       self._iteration + total - 1,
+                    "loss":        avg_loss,
+                    "lr":          self._scheduler.get_last_lr()[0] if avg_loss else self.cfg.lr,
+                    "buffer":      len(self._buffer),
+                    "elapsed":     elapsed,
+                    "wins_white":  stats.get("wins_white", 0),
+                    "wins_black":  stats.get("wins_black", 0),
+                    "draws":       stats.get("draws", 0),
+                })
+
+            # 4. Checkpoint
             if self._iteration % self.cfg.save_every == 0:
                 self._save_checkpoint()
 
@@ -120,7 +144,7 @@ class Trainer:
     # Self-play
     # ------------------------------------------------------------------
 
-    def _run_self_play(self) -> None:
+    def _run_self_play(self) -> dict:
         """Gera partidas com o modelo atual e insere no buffer."""
         # Salva modelo temporário para os workers (multiprocessing não serializa objetos)
         tmp_path = Path(self.cfg.checkpoint_dir) / "_tmp_selfplay.pt"
@@ -133,7 +157,7 @@ class Trainer:
         )
 
         if self.cfg.n_workers == 1:
-            run_sequential(
+            return run_sequential(
                 n_games=self.cfg.n_self_play_games,
                 evaluator=NNEvaluator.from_checkpoint(tmp_path),
                 buffer=self._buffer,
@@ -141,7 +165,7 @@ class Trainer:
                 c_puct=self.cfg.c_puct,
             )
         else:
-            run_parallel(
+            return run_parallel(
                 n_games=self.cfg.n_self_play_games,
                 checkpoint_path=str(tmp_path),
                 buffer=self._buffer,
