@@ -98,10 +98,37 @@ async def _wait_for_start_button(page, timeout_s: int = 60) -> bool:
     return False
 
 
-async def run(config: Config) -> None:
+def _create_searcher(config: Config):
+    """Cria o motor de busca baseado na configuração."""
+    tb = get_tablebase()
+
+    if config.engine == "mcts":
+        import torch
+        from ..nn.model import DamaNet
+        from ..search.mcts_searcher import MCTSSearcher
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        if config.model_path:
+            checkpoint = torch.load(config.model_path, map_location=device, weights_only=False)
+            model_kwargs = checkpoint.get("model_kwargs", {})
+            model = DamaNet(**model_kwargs)
+            model.load_state_dict(checkpoint["model_state_dict"])
+        else:
+            model = DamaNet()
+            logger.warning("Nenhum modelo especificado — usando pesos aleatórios!")
+
+        logger.info("Motor: MCTS (device=%s, sims=%d)", device, config.mcts_simulations)
+        return MCTSSearcher(model, device, tablebase=tb, simulations_per_move=config.mcts_simulations)
+
+    # Padrão: alpha-beta clássico
     tt = TranspositionTable(size_mb=config.tt_size_mb)
-    tb = get_tablebase()    # carrega do disco ou gera (primeira vez: ~80s)
-    searcher = Searcher(tt, tablebase=tb)
+    logger.info("Motor: Alpha-Beta (TT=%dMB)", config.tt_size_mb)
+    return Searcher(tt, tablebase=tb)
+
+
+async def run(config: Config) -> None:
+    searcher = _create_searcher(config)
 
     async with create_browser(headless=config.headless) as main_page:
         logger.info("Navegando para %s", config.url)

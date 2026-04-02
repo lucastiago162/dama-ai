@@ -13,4 +13,9 @@ class Config(BaseSettings):
     log_level: str = "INFO"
     tt_size_mb: int = 64
 
+    # Motor de busca: "alphabeta" (clássico) ou "mcts" (IA neural)
+    engine: str = "alphabeta"
+    model_path: str | None = None
+    mcts_simulations: int = 400
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}

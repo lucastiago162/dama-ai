@@ -20,6 +20,10 @@ def main() -> None:
     parser.add_argument("--headless", action="store_true",    help="Modo invisível")
     parser.add_argument("--tt-mb",    type=int, default=None, help="Tamanho da TT em MB")
     parser.add_argument("--log",      default=None,  help="Nível de log (DEBUG/INFO/WARNING)")
+    parser.add_argument("--engine",   default=None,  choices=["alphabeta", "mcts"],
+                        help="Motor: alphabeta (clássico) ou mcts (IA neural)")
+    parser.add_argument("--model",    default=None,  help="Caminho do modelo .pt ou .onnx")
+    parser.add_argument("--sims",     type=int, default=None, help="Simulações MCTS por lance")
     args = parser.parse_args()
 
     # Carrega configuração base (env / .env)
@@ -36,6 +40,12 @@ def main() -> None:
         overrides["tt_size_mb"] = args.tt_mb
     if args.log:
         overrides["log_level"] = args.log.upper()
+    if args.engine:
+        overrides["engine"] = args.engine
+    if args.model:
+        overrides["model_path"] = args.model
+    if args.sims is not None:
+        overrides["mcts_simulations"] = args.sims
 
     config = Config(**overrides)
 

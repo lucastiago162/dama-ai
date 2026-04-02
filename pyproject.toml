@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "dama-ai"
 version = "0.1.0"
 description = "Bot de damas brasileiras para jogar online"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "playwright>=1.40",
     "pydantic-settings>=2.0",
@@ -14,9 +14,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pytest-playwright>=0.4"]
+ml = ["torch>=2.0", "numpy>=1.24"]
+onnx = ["onnxruntime>=1.15"]
 
 [project.scripts]
 dama-ai = "scripts.play:main"
+
+[tool.setuptools.packages.find]
+include = ["dama*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
