@@ -70,6 +70,12 @@ class TrainingConfig:
     buffer_path: str = "checkpoints/replay_buffer.pkl"
     save_every: int = 5
 
+    # Arena automática
+    arena_every: int = 25          # roda arena a cada N iterações (0 = desativado)
+    arena_games: int = 20          # partidas por arena
+    arena_ms_per_move: int = 300   # ms por lance na arena (mais rápido que self-play)
+    arena_min_win_rate: float = 0.55  # taxa mínima para promover
+
     def checkpoint_path(self, iteration: int) -> Path:
         return Path(self.checkpoint_dir) / f"model_iter{iteration:04d}.pt"
 

@@ -23,6 +23,7 @@ import torch.optim as optim
 
 from ..neural.model import DamaNet
 from ..neural.nn_evaluator import NNEvaluator
+from .arena import Arena
 from .config import TrainingConfig
 from .replay_buffer import ReplayBuffer
 from .self_play import run_parallel, run_sequential
@@ -66,6 +67,9 @@ class Trainer:
 
         # Histórico de perdas
         self._loss_history: list[float] = []
+
+        # Campeão atual (para arena automática)
+        self._champion_path = Path(self.cfg.checkpoint_dir) / "model_champion.pt"
 
     # ------------------------------------------------------------------
     # Loop principal
@@ -136,6 +140,11 @@ class Trainer:
             # 4. Checkpoint
             if self._iteration % self.cfg.save_every == 0:
                 self._save_checkpoint()
+
+            # 5. Arena automática
+            if (self.cfg.arena_every > 0 and
+                    self._iteration % self.cfg.arena_every == 0):
+                self._run_arena()
 
         # Salva ao final
         self._save_checkpoint(final=True)
@@ -210,6 +219,38 @@ class Trainer:
     # ------------------------------------------------------------------
     # Persistência
     # ------------------------------------------------------------------
+
+    def _run_arena(self) -> None:
+        """Compara modelo atual contra campeão. Promove se ganhar."""
+        # Se não há campeão ainda, o atual vira o campeão
+        if not self._champion_path.exists():
+            NNEvaluator(self._model).save(self._champion_path)
+            logger.info("Arena iter %d: campeão inicial salvo.", self._iteration)
+            return
+
+        challenger = NNEvaluator(self._model)
+        champion = NNEvaluator.from_checkpoint(self._champion_path)
+
+        arena = Arena(
+            n_games=self.cfg.arena_games,
+            ms_per_move=self.cfg.arena_ms_per_move,
+            min_win_rate=self.cfg.arena_min_win_rate,
+        )
+        result = arena.compare(challenger, champion)
+
+        if result.promoted:
+            NNEvaluator(self._model).save(self._champion_path)
+            logger.info(
+                "Arena iter %d: PROMOVIDO! %.0f%% (%dV/%dE/%dD) → novo campeão salvo.",
+                self._iteration, result.win_rate * 100,
+                result.wins_challenger, result.draws, result.wins_champion,
+            )
+        else:
+            logger.info(
+                "Arena iter %d: mantém campeão. %.0f%% (%dV/%dE/%dD)",
+                self._iteration, result.win_rate * 100,
+                result.wins_challenger, result.draws, result.wins_champion,
+            )
 
     def _save_checkpoint(self, final: bool = False) -> None:
         """Salva modelo e buffer."""

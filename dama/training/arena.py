@@ -114,6 +114,9 @@ class Arena:
                 on_game({"game": i + 1, "total": self.n_games,
                          "side": "brancas", "outcome": outcome,
                          "result": result, "min_win_rate": self.min_win_rate})
+            if self._impossible_to_promote(result, i + 1):
+                logger.info("Arena: impossível promover após %d partidas — abortando.", i + 1)
+                return result
 
         # Outra metade: challenger=pretas, champion=brancas
         for i in range(self.n_games - half):
@@ -125,10 +128,20 @@ class Arena:
                 on_game({"game": half + i + 1, "total": self.n_games,
                          "side": "pretas", "outcome": outcome,
                          "result": result, "min_win_rate": self.min_win_rate})
+            if self._impossible_to_promote(result, half + i + 1):
+                logger.info("Arena: impossível promover após %d partidas — abortando.", half + i + 1)
+                return result
 
         result.promoted = result.win_rate >= self.min_win_rate
         logger.info("%s", result)
         return result
+
+    def _impossible_to_promote(self, result: ArenaResult, played: int) -> bool:
+        """Retorna True se matematicamente impossível atingir min_win_rate."""
+        pts = result.wins_challenger + 0.5 * result.draws
+        remaining = self.n_games - played
+        max_pts = pts + remaining
+        return (max_pts / self.n_games) < self.min_win_rate
 
     # ------------------------------------------------------------------
     # Partida entre dois avaliadores
