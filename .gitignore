@@ -1,0 +1,26 @@
+# Checkpoints e buffers de treinamento (arquivos grandes)
+checkpoints/
+checkpoints_v2/
+*.pt
+*.pkl
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Ambiente virtual
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
