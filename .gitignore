@@ -1,7 +1,4 @@
-# Checkpoints e buffers de treinamento (arquivos grandes)
-checkpoints/
-checkpoints_v2/
-*.pt
+# Replay buffers (arquivos grandes >100MB)
 *.pkl
 
 # Python
