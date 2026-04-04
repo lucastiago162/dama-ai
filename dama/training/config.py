@@ -71,7 +71,7 @@ class TrainingConfig:
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
     min_buffer_size: int = 1_000
-    policy_weight: float = 1.0          # peso da policy loss vs value loss
+    policy_weight: float = 0.1          # peso da policy loss vs value loss
 
     # Replay buffer
     buffer_max_size: int = 500_000
