@@ -180,6 +180,7 @@ async def run(config: Config) -> None:
         )
 
         _empty_pos_count = 0  # retentativas consecutivas de posição vazia
+        _drift_count = 0      # resync failures consecutivos
 
         while True:
             try:
@@ -242,6 +243,7 @@ async def run(config: Config) -> None:
                         continue
 
                 _empty_pos_count = 0  # posição válida lida com sucesso
+                _drift_count = 0      # resync ok, reseta contador
 
                 # Força a vez correta
                 if side_white != pos.turn_white:
@@ -273,7 +275,16 @@ async def run(config: Config) -> None:
                 await adapter.wait_for_our_turn(game_page, after_move=True)
 
             except PositionDriftError as e:
-                logger.warning("Resync feito — rebuscando posição: %s", e)
+                _drift_count += 1
+                logger.warning("Resync feito (%d) — rebuscando posição: %s", _drift_count, e)
+                if _drift_count >= 3:
+                    logger.error("Resync falhou %d vezes seguidas — aguardando 5s e forçando releitura do canvas.", _drift_count)
+                    if hasattr(adapter, "_needs_canvas_resync"):
+                        adapter._needs_canvas_resync = True
+                    _drift_count = 0
+                    await asyncio.sleep(5)
+                else:
+                    await asyncio.sleep(1)
                 continue
             except TargetClosedError:
                 logger.info("Jogo encerrado (conexão perdida ou aba fechada).")

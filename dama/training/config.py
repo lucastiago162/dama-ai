@@ -19,6 +19,8 @@ class TrainingConfig:
         ms_per_move       : tempo MCTS por lance em ms (mais tempo = dados melhores)
         n_workers         : processos paralelos (None = todos os cores)
         c_puct            : constante de exploração PUCT
+        value_td_lambda   : blend do value target (0=só MCTS Q, 1=só outcome final)
+                            0.5 reduz ruído mantendo sinal do resultado real
 
     Rede neural:
         hidden_size       : largura das camadas ocultas
@@ -32,6 +34,7 @@ class TrainingConfig:
         weight_decay      : L2 regularização
         grad_clip         : clipping do gradiente (0 = desativado)
         min_buffer_size   : exemplos mínimos no buffer antes de treinar
+        policy_weight     : peso da policy loss em relação à value loss
 
     Replay buffer:
         buffer_max_size   : capacidade máxima do buffer
@@ -40,14 +43,21 @@ class TrainingConfig:
         checkpoint_dir    : diretório para salvar checkpoints
         buffer_path       : caminho do replay buffer persistido
         save_every        : salva checkpoint a cada N iterações
+
+    Arena:
+        arena_every       : roda arena a cada N iterações (0 = desativado)
+        arena_games       : partidas por arena
+        arena_ms_per_move : ms por lance na arena
+        arena_min_win_rate: taxa mínima para promover o desafiante
     """
 
     # Self-play
     n_iterations: int = 100
-    n_self_play_games: int = 50
-    ms_per_move: int = 400
-    n_workers: int | None = None       # None = cpu_count()
+    n_self_play_games: int = 100        # era 50 — mais dados por iteração
+    ms_per_move: int = 800              # era 400 — MCTS mais profundo = dados melhores
+    n_workers: int | None = None        # None = cpu_count()
     c_puct: float = 1.5
+    value_td_lambda: float = 0.5        # blend MCTS Q (0) ↔ outcome final (1)
 
     # Rede neural
     hidden_size: int = 256
@@ -55,26 +65,27 @@ class TrainingConfig:
 
     # Treinamento
     batch_size: int = 512
-    n_epochs: int = 10
+    n_epochs: int = 20                  # era 10 — mais atualização por iteração
     lr: float = 1e-3
-    lr_decay: float = 0.995            # lr *= lr_decay por iteração
+    lr_decay: float = 0.995
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
     min_buffer_size: int = 1_000
+    policy_weight: float = 1.0          # peso da policy loss vs value loss
 
     # Replay buffer
     buffer_max_size: int = 500_000
 
     # Persistência
-    checkpoint_dir: str = "checkpoints"
-    buffer_path: str = "checkpoints/replay_buffer.pkl"
+    checkpoint_dir: str = "checkpoints_v2"
+    buffer_path: str = "checkpoints_v2/replay_buffer.pkl"
     save_every: int = 5
 
     # Arena automática
-    arena_every: int = 25          # roda arena a cada N iterações (0 = desativado)
-    arena_games: int = 20          # partidas por arena
-    arena_ms_per_move: int = 300   # ms por lance na arena (mais rápido que self-play)
-    arena_min_win_rate: float = 0.55  # taxa mínima para promover
+    arena_every: int = 25
+    arena_games: int = 20
+    arena_ms_per_move: int = 300
+    arena_min_win_rate: float = 0.55
 
     def checkpoint_path(self, iteration: int) -> Path:
         return Path(self.checkpoint_dir) / f"model_iter{iteration:04d}.pt"

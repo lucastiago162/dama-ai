@@ -6,9 +6,17 @@ Ciclo por iteração:
   2. Fit        → N_EPOCHS de gradient descent sobre mini-batches do buffer
   3. Checkpoint → salva modelo e buffer
 
-Função de perda: MSE entre valor previsto (tanh) e resultado real (±1 / 0).
+Função de perda combinada:
+  loss = value_loss + policy_weight * policy_loss
+
+  value_loss  : MSE(valor_previsto, value_target)
+                onde value_target = blend(MCTS_Q, outcome_final)
+
+  policy_loss : cross-entropy entre logits da policy e visit counts MCTS
+                Só é calculada para exemplos que têm policy (novos).
+                Exemplos antigos (sem policy) contribuem apenas para value_loss.
+
 O modelo prevê em [-1, +1]; os alvos também estão em [-1, +1].
-Não há escala — VALUE_SCALE é apenas para interface com o alfa-beta.
 """
 from __future__ import annotations
 
@@ -19,6 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 from ..neural.model import DamaNet
@@ -36,7 +45,7 @@ class Trainer:
 
     Args:
         config   : hiperparâmetros
-        device   : 'cpu' ou 'cuda' (Xeon usa 'cpu')
+        device   : 'cpu' ou 'cuda'
         resume   : se True, tenta carregar checkpoint e buffer existentes
     """
 
@@ -50,7 +59,6 @@ class Trainer:
         self.device = device
         self._iteration = 0
 
-        # Modelo e otimizador
         self._model, self._iteration = self._load_or_create_model(resume)
         self._optimizer = optim.Adam(
             self._model.parameters(),
@@ -60,15 +68,10 @@ class Trainer:
         self._scheduler = optim.lr_scheduler.ExponentialLR(
             self._optimizer, gamma=self.cfg.lr_decay
         )
-        self._loss_fn = nn.MSELoss()
+        self._value_loss_fn = nn.MSELoss()
 
-        # Replay buffer
         self._buffer = self._load_or_create_buffer(resume)
-
-        # Histórico de perdas
         self._loss_history: list[float] = []
-
-        # Campeão atual (para arena automática)
         self._champion_path = Path(self.cfg.checkpoint_dir) / "model_champion.pt"
 
     # ------------------------------------------------------------------
@@ -80,31 +83,25 @@ class Trainer:
         n_iterations: int | None = None,
         on_iteration: callable | None = None,
     ) -> None:
-        """Executa o loop de treinamento.
-
-        Args:
-            n_iterations  : quantas iterações rodar (None = cfg.n_iterations)
-            on_iteration  : callback chamado ao fim de cada iteração com um dict:
-                            {iter, total, loss, lr, buffer, elapsed,
-                             wins_white, wins_black, draws}
-        """
+        """Executa o loop de treinamento."""
         total = n_iterations or self.cfg.n_iterations
         logger.info(
             "Iniciando treinamento: %d iterações, device=%s, modelo=%d params",
             total, self.device, self._model.num_parameters,
         )
 
+        if self.cfg.arena_every > 0 and not self._champion_path.exists():
+            self._init_champion()
+
         for _ in range(total):
             self._iteration += 1
             t0 = time.time()
 
-            # 1. Self-play
             stats = self._run_self_play()
 
             elapsed = time.time() - t0
             avg_loss = None
 
-            # 2. Treinamento da rede
             if len(self._buffer) >= self.cfg.min_buffer_size:
                 avg_loss = self._fit()
                 self._loss_history.append(avg_loss)
@@ -123,7 +120,6 @@ class Trainer:
                     self._iteration, len(self._buffer), self.cfg.min_buffer_size,
                 )
 
-            # 3. Callback do dashboard
             if on_iteration is not None:
                 on_iteration({
                     "iter":        self._iteration,
@@ -137,16 +133,13 @@ class Trainer:
                     "draws":       stats.get("draws", 0),
                 })
 
-            # 4. Checkpoint
             if self._iteration % self.cfg.save_every == 0:
                 self._save_checkpoint()
 
-            # 5. Arena automática
             if (self.cfg.arena_every > 0 and
                     self._iteration % self.cfg.arena_every == 0):
                 self._run_arena()
 
-        # Salva ao final
         self._save_checkpoint(final=True)
 
     # ------------------------------------------------------------------
@@ -155,7 +148,6 @@ class Trainer:
 
     def _run_self_play(self) -> dict:
         """Gera partidas com o modelo atual e insere no buffer."""
-        # Salva modelo temporário para os workers (multiprocessing não serializa objetos)
         tmp_path = Path(self.cfg.checkpoint_dir) / "_tmp_selfplay.pt"
         evaluator = NNEvaluator(self._model)
         evaluator.save(tmp_path)
@@ -172,6 +164,7 @@ class Trainer:
                 buffer=self._buffer,
                 ms_per_move=self.cfg.ms_per_move,
                 c_puct=self.cfg.c_puct,
+                td_lambda=self.cfg.value_td_lambda,
             )
         else:
             return run_parallel(
@@ -181,27 +174,48 @@ class Trainer:
                 n_workers=self.cfg.n_workers,
                 ms_per_move=self.cfg.ms_per_move,
                 c_puct=self.cfg.c_puct,
+                td_lambda=self.cfg.value_td_lambda,
             )
 
     # ------------------------------------------------------------------
-    # Gradient descent
+    # Gradient descent — value loss + policy loss
     # ------------------------------------------------------------------
 
     def _fit(self) -> float:
-        """Roda N_EPOCHS de gradient descent. Retorna a perda média."""
+        """Roda N_EPOCHS de gradient descent. Retorna a perda média total."""
         self._model.train()
         total_loss = 0.0
         n_steps = 0
 
-        for epoch in range(self.cfg.n_epochs):
-            encoded_np, values_np = self._buffer.sample(self.cfg.batch_size)
+        for _ in range(self.cfg.n_epochs):
+            encoded_np, values_np, policies_np = self._buffer.sample(self.cfg.batch_size)
 
-            x = torch.from_numpy(encoded_np).to(self.device)
-            y = torch.from_numpy(values_np).unsqueeze(1).to(self.device)
+            x        = torch.from_numpy(encoded_np).to(self.device)
+            y_value  = torch.from_numpy(values_np).unsqueeze(1).to(self.device)
 
             self._optimizer.zero_grad()
-            pred = self._model(x)
-            loss = self._loss_fn(pred, y)
+            pred_value, pred_policy_logits = self._model(x)
+
+            # --- Value loss (MSE) ---
+            loss = self._value_loss_fn(pred_value, y_value)
+
+            # --- Policy loss (cross-entropy vs visit counts MCTS) ---
+            if policies_np is not None:
+                y_policy = torch.from_numpy(policies_np).to(self.device)  # (B, 1024)
+
+                # Só usa exemplos que têm policy (soma > 0)
+                have_policy = y_policy.sum(dim=1) > 0  # (B,)
+
+                if have_policy.any():
+                    log_probs = F.log_softmax(
+                        pred_policy_logits[have_policy], dim=-1
+                    )
+                    targets = y_policy[have_policy]
+                    # KL: -sum(target * log_prob) — equivalente a cross-entropy
+                    # com distribuição alvo densa (zeros em movimentos ilegais)
+                    policy_loss = -(targets * log_probs).sum(dim=-1).mean()
+                    loss = loss + self.cfg.policy_weight * policy_loss
+
             loss.backward()
 
             if self.cfg.grad_clip > 0:
@@ -220,14 +234,47 @@ class Trainer:
     # Persistência
     # ------------------------------------------------------------------
 
-    def _run_arena(self) -> None:
-        """Compara modelo atual contra campeão. Promove se ganhar."""
-        # Se não há campeão ainda, o atual vira o campeão
-        if not self._champion_path.exists():
+    def _init_champion(self) -> None:
+        """Roda torneio entre checkpoints existentes para definir o campeão inicial."""
+        ckpt_dir = Path(self.cfg.checkpoint_dir)
+        checkpoints = sorted(ckpt_dir.glob("model_iter*.pt"))
+        if not checkpoints:
             NNEvaluator(self._model).save(self._champion_path)
-            logger.info("Arena iter %d: campeão inicial salvo.", self._iteration)
+            logger.info("Campeão inicial: modelo atual (sem checkpoints anteriores).")
             return
 
+        logger.info(
+            "Inicializando campeão via torneio de %d checkpoints...", len(checkpoints)
+        )
+
+        import shutil
+        shutil.copy2(checkpoints[0], self._champion_path)
+        logger.info("Campeão inicial: %s", checkpoints[0].name)
+
+        arena = Arena(
+            n_games=self.cfg.arena_games,
+            ms_per_move=self.cfg.arena_ms_per_move,
+            min_win_rate=self.cfg.arena_min_win_rate,
+        )
+
+        for ckpt in checkpoints[1:]:
+            challenger = NNEvaluator.from_checkpoint(ckpt)
+            champion = NNEvaluator.from_checkpoint(self._champion_path)
+            result = arena.compare(challenger, champion)
+            if result.promoted:
+                shutil.copy2(ckpt, self._champion_path)
+                logger.info(
+                    "Torneio: %s promovido! (%.0f%%)", ckpt.name, result.win_rate * 100
+                )
+            else:
+                logger.info(
+                    "Torneio: %s eliminado (%.0f%%)", ckpt.name, result.win_rate * 100
+                )
+
+        logger.info("Campeão definido: %s", self._champion_path)
+
+    def _run_arena(self) -> None:
+        """Compara modelo atual contra campeão. Promove se ganhar."""
         challenger = NNEvaluator(self._model)
         champion = NNEvaluator.from_checkpoint(self._champion_path)
 
@@ -256,14 +303,9 @@ class Trainer:
         """Salva modelo e buffer."""
         evaluator = NNEvaluator(self._model)
 
-        # Checkpoint numerado
         ckpt_path = self.cfg.checkpoint_path(self._iteration)
         evaluator.save(ckpt_path)
-
-        # Atalho "latest"
         evaluator.save(self.cfg.latest_model_path())
-
-        # Buffer
         self._buffer.save(self.cfg.buffer_path)
 
         logger.info(
@@ -276,19 +318,23 @@ class Trainer:
         """Carrega o modelo mais recente ou cria um novo."""
         latest = self.cfg.latest_model_path()
         if resume and latest.exists():
-            import torch
             data = torch.load(latest, map_location=self.device, weights_only=True)
             model = DamaNet(
                 hidden_size=data.get("hidden_size", self.cfg.hidden_size),
                 n_blocks=data.get("n_blocks", self.cfg.n_blocks),
             )
-            model.load_state_dict(data["model_state"])
+            has_policy = data.get("has_policy", False)
+            if has_policy:
+                model.load_state_dict(data["model_state"])
+            else:
+                model.load_state_dict(data["model_state"], strict=False)
+                logger.info(
+                    "Checkpoint antigo (sem policy head). "
+                    "Policy head inicializada aleatoriamente."
+                )
             model.to(self.device)
-            # Detecta iteração pelo nome do checkpoint mais recente
             iteration = self._detect_last_iteration()
-            logger.info(
-                "Modelo carregado: %s (iter=%d)", latest, iteration
-            )
+            logger.info("Modelo carregado: %s (iter=%d)", latest, iteration)
             return model, iteration
 
         model = DamaNet(
@@ -312,7 +358,7 @@ class Trainer:
         checkpoints = sorted(ckpt_dir.glob("model_iter*.pt"))
         if not checkpoints:
             return 0
-        last = checkpoints[-1].stem  # "model_iter0042"
+        last = checkpoints[-1].stem
         try:
             return int(last.replace("model_iter", ""))
         except ValueError:

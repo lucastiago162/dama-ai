@@ -5,22 +5,29 @@ Implementa a interface Evaluator (dama/search/evaluator.py) usando DamaNet.
 O valor de saída da rede é em [-1, +1]; multiplicamos por VALUE_SCALE para
 ficar na mesma grandeza do avaliador heurístico (~centenas/milhares de pontos).
 
-Uso:
-    from dama.neural.nn_evaluator import NNEvaluator
-    evaluator = NNEvaluator.from_checkpoint("modelo.pt")
-    searcher  = Searcher(tt, evaluator=evaluator)
+Métodos adicionais para o pipeline AlphaZero:
+  policy_priors(pos, moves) → {move: prior}   — priors para o MCTS
+
+Compatibilidade retroativa:
+  Checkpoints antigos (sem policy head) são carregados com strict=False;
+  a policy head inicializa aleatoriamente e é treinada a partir daí.
 """
 from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 
 from ..engine.position import Position
 from ..search.evaluator import Evaluator
-from .encoding import position_to_tensor, positions_to_tensor
+from .encoding import position_to_tensor, positions_to_tensor, move_to_idx
 from .model import DamaNet
+
+if TYPE_CHECKING:
+    from ..engine.position import Move
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +58,8 @@ class NNEvaluator:
         """Avalia uma posição. Retorna float na escala heurística."""
         tensor = position_to_tensor(pos).unsqueeze(0).to(self._device)
         with torch.no_grad():
-            value = self._model(tensor).item()
-        return value * VALUE_SCALE
+            value, _ = self._model(tensor)
+        return value.item() * VALUE_SCALE
 
     def evaluate_batch(self, positions: list[Position]) -> list[float]:
         """Avalia em lote — muito mais eficiente que chamar evaluate() N vezes."""
@@ -61,9 +68,43 @@ class NNEvaluator:
             batch = positions[start : start + self._batch_size]
             tensor = positions_to_tensor(batch).to(self._device)
             with torch.no_grad():
-                values = self._model(tensor).squeeze(1).tolist()
-            results.extend(v * VALUE_SCALE for v in values)
+                values, _ = self._model(tensor)
+            results.extend(v * VALUE_SCALE for v in values.squeeze(1).tolist())
         return results
+
+    # ------------------------------------------------------------------
+    # Policy (para o MCTS)
+    # ------------------------------------------------------------------
+
+    def policy_priors(self, pos: Position, moves: "list[Move]") -> "dict[Move, float]":
+        """Retorna prior de política para cada lance legal.
+
+        Roda a policy head sobre `pos` e aplica softmax apenas sobre os
+        índices correspondentes aos lances legais. Lances ilegais não
+        recebem probabilidade.
+
+        Args:
+            pos   : posição atual
+            moves : lances legais (lista não vazia)
+
+        Returns:
+            {move: prior} com probabilidades somando 1.0
+        """
+        if not moves:
+            return {}
+
+        tensor = position_to_tensor(pos).unsqueeze(0).to(self._device)
+        with torch.no_grad():
+            _, policy_logits = self._model(tensor)
+
+        logits = policy_logits.squeeze(0)  # (POLICY_SIZE,)
+
+        # Extrai logits apenas dos lances legais e aplica softmax
+        indices = [move_to_idx(m) for m in moves]
+        legal_logits = logits[indices]
+        probs = F.softmax(legal_logits, dim=0).tolist()
+
+        return {m: p for m, p in zip(moves, probs)}
 
     # ------------------------------------------------------------------
     # Persistência
@@ -77,12 +118,17 @@ class NNEvaluator:
             "model_state": self._model.state_dict(),
             "hidden_size": self._model.hidden_size,
             "n_blocks": self._model.n_blocks,
+            "has_policy": True,
         }, path)
         logger.info("Modelo salvo em %s (%d parâmetros)", path, self._model.num_parameters)
 
     @classmethod
     def from_checkpoint(cls, path: str | Path, device: str = "cpu") -> "NNEvaluator":
-        """Carrega um NNEvaluator a partir de um checkpoint salvo."""
+        """Carrega um NNEvaluator a partir de um checkpoint salvo.
+
+        Compatível com checkpoints antigos (sem policy head): a policy head
+        é inicializada aleatoriamente e será treinada a partir do zero.
+        """
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Checkpoint não encontrado: {path}")
@@ -91,7 +137,17 @@ class NNEvaluator:
             hidden_size=data.get("hidden_size", 256),
             n_blocks=data.get("n_blocks", 4),
         )
-        model.load_state_dict(data["model_state"])
+        has_policy = data.get("has_policy", False)
+        if has_policy:
+            model.load_state_dict(data["model_state"])
+        else:
+            # Checkpoint antigo: carrega só as chaves que existem (value head etc.)
+            # A policy head fica com pesos aleatórios e será treinada do zero.
+            model.load_state_dict(data["model_state"], strict=False)
+            logger.info(
+                "Checkpoint antigo detectado (sem policy head). "
+                "Policy head inicializada aleatoriamente."
+            )
         model.to(device)
         logger.info(
             "Modelo carregado de %s — %d parâmetros, device=%s",

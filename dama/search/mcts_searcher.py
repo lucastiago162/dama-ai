@@ -7,6 +7,12 @@ retorna o melhor Move. Pode ser trocado diretamente no game_loop.
 Dois modos de seleção do lance final:
   - temperature=0  : escolhe o filho com mais visitas (modo torneio)
   - temperature>0  : amostra proporcional a N^(1/T) (modo treinamento)
+
+Método adicional para self-play:
+  search_and_stats(pos, time_ms) → (move, policy_dict, root_value_white)
+    Retorna o lance escolhido, a distribuição de visitas normalizada e
+    a estimativa de valor da posição na perspectiva das brancas.
+    Usado pelo self-play para gerar alvos de treinamento ricos.
 """
 from __future__ import annotations
 
@@ -31,6 +37,7 @@ class MCTSSearcher:
 
     Args:
         evaluator    : implementa Evaluator.evaluate() / evaluate_batch()
+                       Se também tiver policy_priors(), usa como prior PUCT.
         tablebase    : tablebase de finais (opcional)
         c_puct       : constante de exploração PUCT
         add_noise    : adiciona ruído Dirichlet na raiz (ativar no treino)
@@ -51,18 +58,14 @@ class MCTSSearcher:
         self._add_noise = add_noise
         self._temperature = temperature
         self._book = OpeningBook()
+        self._has_policy = hasattr(self._evaluator, "policy_priors")
 
     # ------------------------------------------------------------------
     # Interface pública
     # ------------------------------------------------------------------
 
     def search(self, pos: Position, time_limit_ms: int) -> Move:
-        """Executa MCTS e retorna o melhor lance.
-
-        Args:
-            pos           : posição atual
-            time_limit_ms : orçamento de tempo em milissegundos
-        """
+        """Executa MCTS e retorna o melhor lance."""
         # Livro de abertura (resposta instantânea)
         book_move = self._book.lookup(pos)
         if book_move is not None:
@@ -77,47 +80,66 @@ class MCTSSearcher:
         if len(moves) == 1:
             return moves[0]
 
-        root = MCTSNode(pos)
-        self._expand_node(root)
-
-        if self._add_noise:
-            self._apply_dirichlet_noise(root)
-
-        deadline = time.time() + time_limit_ms / 1000.0
-        simulations = 0
-
-        while time.time() < deadline:
-            self._simulate(root)
-            simulations += 1
-
+        root = self._run_mcts(pos, moves, time_limit_ms)
         move = self._select_move(root)
+
         visits = root.visit_counts()
         logger.info(
             "MCTS: %s (sims=%d, N=%d, Q=%.3f)",
-            move, simulations,
+            move, root.N,
             visits.get(move, 0),
             -root.children[move].Q if move in root.children else 0.0,
         )
         return move
 
-    # ------------------------------------------------------------------
-    # Inferência de política para treinamento (retorna distribuição)
-    # ------------------------------------------------------------------
-
-    def policy_vector(self, pos: Position, time_limit_ms: int) -> dict[Move, float]:
-        """Executa MCTS e retorna distribuição de visitas normalizada.
+    def search_and_stats(
+        self,
+        pos: Position,
+        time_limit_ms: int,
+    ) -> tuple[Move, dict[Move, float], float]:
+        """Executa MCTS e retorna lance, política e valor da posição.
 
         Usado pelo self-play para gerar alvos de treinamento.
-        Retorna {move: probabilidade} para todos os movimentos legais.
+
+        Returns:
+            move             : lance escolhido
+            policy_dict      : {move: probabilidade} normalizada pelos visit counts
+            root_value_white : estimativa de valor em perspectiva das brancas ∈ [-1,+1]
         """
         moves = generate_moves(pos)
         if not moves:
-            return {}
+            raise ValueError("Sem movimentos legais")
         if len(moves) == 1:
-            return {moves[0]: 1.0}
+            # Único lance: política trivial; valor da posição via avaliador
+            policy = {moves[0]: 1.0}
+            tensor_val = self._evaluator.evaluate(pos)
+            from ..neural.nn_evaluator import VALUE_SCALE
+            root_value_white = max(-1.0, min(1.0, tensor_val / VALUE_SCALE))
+            return moves[0], policy, root_value_white
 
+        root = self._run_mcts(pos, moves, time_limit_ms)
+        move = self._select_move(root)
+
+        # Política: distribuição de visitas normalizada
+        visits = root.visit_counts()
+        total = sum(visits.values()) or 1
+        policy = {m: n / total for m, n in visits.items()}
+
+        # Valor da raiz: Q do nó raiz (perspectiva do jogador atual) → brancas
+        root_value = root.W / root.N if root.N > 0 else 0.0
+        root_value = max(-1.0, min(1.0, root_value))
+        root_value_white = root_value if pos.turn_white else -root_value
+
+        return move, policy, root_value_white
+
+    # ------------------------------------------------------------------
+    # Núcleo do MCTS
+    # ------------------------------------------------------------------
+
+    def _run_mcts(self, pos: Position, moves: list[Move], time_limit_ms: int) -> MCTSNode:
+        """Executa as simulações MCTS e retorna o nó raiz."""
         root = MCTSNode(pos)
-        self._expand_node(root)
+        self._expand_node(root, moves)
 
         if self._add_noise:
             self._apply_dirichlet_noise(root)
@@ -126,13 +148,7 @@ class MCTSSearcher:
         while time.time() < deadline:
             self._simulate(root)
 
-        visits = root.visit_counts()
-        total = sum(visits.values()) or 1
-        return {m: n / total for m, n in visits.items()}
-
-    # ------------------------------------------------------------------
-    # Núcleo do MCTS
-    # ------------------------------------------------------------------
+        return root
 
     def _simulate(self, root: MCTSNode) -> None:
         """Uma iteração MCTS: seleção → expansão → avaliação → backup."""
@@ -144,12 +160,12 @@ class MCTSSearcher:
 
         # 2. Terminal: backup com resultado real
         if node._terminal:
-            # Sem movimentos → quem chegou aqui perdeu
             node.backup(-1.0)
             return
 
         # 3. Expansão
-        self._expand_node(node)
+        moves = generate_moves(node.pos)
+        self._expand_node(node, moves)
 
         # 4. Avaliação pela rede (ou heurística)
         value = self._evaluate_leaf(node)
@@ -157,17 +173,23 @@ class MCTSSearcher:
         # 5. Backup
         node.backup(value)
 
-    def _expand_node(self, node: MCTSNode) -> None:
-        """Expande um nó com prior uniforme."""
-        node.expand(priors=None)
+    def _expand_node(self, node: MCTSNode, moves: list[Move] | None = None) -> None:
+        """Expande um nó com priors da policy head (ou uniforme como fallback)."""
+        if moves is None:
+            moves = generate_moves(node.pos)
+
+        if self._has_policy and moves:
+            priors = self._evaluator.policy_priors(node.pos, moves)
+        else:
+            priors = None
+
+        node.expand(priors=priors)
 
     def _evaluate_leaf(self, node: MCTSNode) -> float:
         """Avalia a posição de uma folha recém-expandida.
 
-        Retorna valor na perspectiva do jogador ATUAL do nó
-        (negamax: positivo = bom para quem vai jogar aqui).
+        Retorna valor na perspectiva do jogador ATUAL do nó (negamax).
         """
-        # Tablebase tem prioridade máxima
         if self._tb is not None:
             from .tablebase import WIN as TB_WIN, LOSS as TB_LOSS
             result = self._tb.probe(node.pos)
@@ -176,17 +198,12 @@ class MCTSSearcher:
                     return 1.0
                 if result == TB_LOSS:
                     return -1.0
-                return 0.0  # empate
+                return 0.0
 
-        # Avaliador (NN ou heurístico) — perspectiva das BRANCAS
         raw = self._evaluator.evaluate(node.pos)
-
-        # Converte para perspectiva do jogador atual
-        # O avaliador retorna em escala heurística; normalizamos para [-1, 1]
         from ..neural.nn_evaluator import VALUE_SCALE
         value = raw / VALUE_SCALE
         value = max(-1.0, min(1.0, value))
-
         return value if node.pos.turn_white else -value
 
     # ------------------------------------------------------------------
@@ -200,10 +217,8 @@ class MCTSSearcher:
             raise ValueError("Raiz sem filhos após busca")
 
         if self._temperature == 0:
-            # Modo torneio: move com mais visitas
             return max(visits, key=lambda m: visits[m])
 
-        # Modo treino: amostragem proporcional a N^(1/T)
         moves = list(visits.keys())
         counts = np.array([visits[m] for m in moves], dtype=np.float64)
         counts = counts ** (1.0 / self._temperature)
@@ -228,5 +243,5 @@ class MCTSSearcher:
         return (
             f"MCTSSearcher(evaluator={self._evaluator!r}, "
             f"c_puct={self._c_puct}, noise={self._add_noise}, "
-            f"temperature={self._temperature})"
+            f"temperature={self._temperature}, policy={self._has_policy})"
         )
