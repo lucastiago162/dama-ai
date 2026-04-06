@@ -277,10 +277,14 @@ async def run(config: Config) -> None:
             except PositionDriftError as e:
                 _drift_count += 1
                 logger.warning("Resync feito (%d) — rebuscando posição: %s", _drift_count, e)
+                # Sempre força resync completo do canvas antes de rebuscar,
+                # garantindo posição limpa independente do número de falhas.
+                if hasattr(adapter, "_needs_canvas_resync"):
+                    adapter._needs_canvas_resync = True
                 if _drift_count >= 3:
-                    logger.error("Resync falhou %d vezes seguidas — aguardando 5s e forçando releitura do canvas.", _drift_count)
-                    if hasattr(adapter, "_needs_canvas_resync"):
-                        adapter._needs_canvas_resync = True
+                    logger.error(
+                        "Resync falhou %d vezes seguidas — aguardando 5s.", _drift_count
+                    )
                     _drift_count = 0
                     await asyncio.sleep(5)
                 else:

@@ -156,6 +156,10 @@ class PlayOKAdapter(BoardAdapter):
         if self._needs_canvas_resync:
             await self._resync_from_canvas(page)
         else:
+            # Pequena espera para garantir que o eco WS do lance do adversário
+            # chegou e foi processado pelo interceptor antes de lermos o histórico.
+            # Sem isso, podemos ler um histórico incompleto (race condition com o WS).
+            await asyncio.sleep(0.3)
             await self._sync_position_from_ws(page)
         return self._current_pos
 
@@ -230,6 +234,8 @@ class PlayOKAdapter(BoardAdapter):
         self._applied_move_count = len(history)
         self._needs_canvas_resync = False
         self._sync_failure_count = 0
+        self._expect_own_echo = False   # resync reconstrói do zero; ecos antigos não se aplicam
+        self._own_echo_remaining = 0
         pos = self._current_pos
         logger.info(
             "Resync por replay WS (%d/%d lances, %d filtrados): wm=%s bm=%s wk=%s bk=%s",
@@ -251,6 +257,22 @@ class PlayOKAdapter(BoardAdapter):
             return
 
         raw_new = history[self._applied_move_count:]
+
+        # Race condition: se o último entry é uma captura do oponente e está sozinho (sem next),
+        # pode ser um leg parcial de um multi-jump ainda em trânsito no WS.
+        # Esperamos 250ms e re-buscamos o histórico para ver se chegou a continuação.
+        if raw_new and 'x' in raw_new[-1].get("alg", ""):
+            last_entry = raw_new[-1]
+            if last_entry.get("player") != self._player_num:  # é do oponente
+                await asyncio.sleep(0.25)
+                try:
+                    history = await page.evaluate(
+                        "() => window._ws_state ? window._ws_state.moveHistory : []"
+                    )
+                except Exception:
+                    pass
+                raw_new = history[self._applied_move_count:]
+
         for i, entry in enumerate(raw_new):
             alg = entry.get("alg", "")
             entry_code = entry.get("code")
@@ -341,9 +363,10 @@ class PlayOKAdapter(BoardAdapter):
             legs.append((move.path[i - 1], move.path[i]))
 
         for leg_idx, (leg_from, leg_to) in enumerate(legs):
-            # Leg 0: aguarda até 500ms (validCodes podem ter sumido durante a busca de 3s)
-            # Legs intermediárias: aguarda até 2s para o servidor enviar novos códigos
-            wait_ms = 2000 if leg_idx > 0 else 500
+            # Leg 0: aguarda até 3000ms — a busca MCTS pode ter demorado e os validCodes
+            # do servidor podem ter chegado durante o processamento. Se ainda não chegaram,
+            # aguardamos. Legs intermediárias: 2s para novos códigos após cada captura.
+            wait_ms = 2000 if leg_idx > 0 else 3000
             valid_codes, table_id = await self._wait_for_valid_codes(page, wait_ms=wait_ms)
 
             if not valid_codes:
@@ -432,12 +455,12 @@ class PlayOKAdapter(BoardAdapter):
 
             time_spent = random.randint(30, 80)
             await page.evaluate(
-                """([tableId, code, timeSpent]) => {
+                """([tableId, playerNum, code, timeSpent]) => {
                     const ws = window._ws_state.ws;
                     if (!ws || ws.readyState !== 1) throw new Error('WS não está aberto');
-                    ws.send(JSON.stringify({i: [92, tableId, 1, code, timeSpent]}));
+                    ws.send(JSON.stringify({i: [92, tableId, playerNum, code, timeSpent]}));
                 }""",
-                [table_id, code, time_spent],
+                [table_id, self._player_num, code, time_spent],
             )
 
             if len(legs) == 1:
@@ -731,15 +754,28 @@ def _find_piece_between(occupied: int, sq1: int, sq2: int) -> int:
 # ---------------------------------------------------------------------------
 
 def _alg_to_sq(sq_str: str) -> int:
-    """Converte notação algébrica PlayOK ("c3") em índice 0-31 do engine.
+    """Converte notação PlayOK em índice 0-31 do engine.
 
-    Referencial PlayOK: coluna a-h (esquerda→direita), linha 1-8 (baixo→cima).
-    Brancas (jogador #1) ficam embaixo (linhas 1-3 no início).
+    Suporta dois formatos:
+      - Numérico:    "22"   → casa 22 (1-indexed) = sq 21 (0-indexed)
+      - Algébrico:   "c3"   → coluna c, linha 3 (referencial PlayOK)
+
+    Referencial algébrico PlayOK:
+      coluna a-h (esquerda→direita), linha 1-8 (baixo→cima).
+      Brancas (jogador #1) ficam embaixo (linhas 1-3 no início).
 
     Layout do engine (0-indexed):
       linha 0 (topo):    casas escuras nas cols 1,3,5,7
       linha 7 (baixo):   casas escuras nas cols 0,2,4,6
     """
+    sq_str = sq_str.strip()
+    # Formato numérico: casa 1-32 (mesmo numbering do engine)
+    if sq_str.isdigit():
+        house = int(sq_str)
+        if not (1 <= house <= 32):
+            raise ValueError(f"Casa fora do intervalo: {sq_str!r}")
+        return house - 1  # converte para 0-indexed
+    # Formato algébrico: "c3"
     col = ord(sq_str[0].lower()) - ord('a')  # 0=a … 7=h
     row = int(sq_str[1:])                    # 1=baixo … 8=cima
     engine_row = 8 - row                     # 0=topo, 7=baixo
