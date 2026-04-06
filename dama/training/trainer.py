@@ -398,14 +398,16 @@ class Trainer:
             return
         opt_path = Path(self.cfg.checkpoint_dir) / "optimizer_state.pt"
         if not opt_path.exists():
-            # Sem estado salvo: avança o scheduler manualmente para o lr correto
-            # (evita reiniciar em lr=1e-3 após iter 60 com lr_decay=0.995)
-            for _ in range(self._iteration):
-                self._scheduler.step()
+            # Sem estado salvo: calcula o LR correto e aplica diretamente
+            # sem chamar scheduler.step() (evita warning do PyTorch)
             if self._iteration > 0:
+                correct_lr = self.cfg.lr * (self.cfg.lr_decay ** self._iteration)
+                for pg in self._optimizer.param_groups:
+                    pg["lr"] = correct_lr
+                self._scheduler.last_epoch = self._iteration
                 logger.info(
-                    "Scheduler avançado %d passos → lr=%.6f",
-                    self._iteration, self._scheduler.get_last_lr()[0],
+                    "LR ajustado para iter %d → lr=%.6f",
+                    self._iteration, correct_lr,
                 )
             return
         try:
@@ -418,9 +420,11 @@ class Trainer:
                 self._scheduler.get_last_lr()[0],
             )
         except Exception as exc:
-            logger.warning("Falha ao restaurar optimizer state (%s) — avançando scheduler.", exc)
-            for _ in range(self._iteration):
-                self._scheduler.step()
+            logger.warning("Falha ao restaurar optimizer state (%s) — recalculando LR.", exc)
+            correct_lr = self.cfg.lr * (self.cfg.lr_decay ** self._iteration)
+            for pg in self._optimizer.param_groups:
+                pg["lr"] = correct_lr
+            self._scheduler.last_epoch = self._iteration
 
     def _load_or_create_buffer(self, resume: bool) -> ReplayBuffer:
         buf_path = Path(self.cfg.buffer_path)
