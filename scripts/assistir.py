@@ -293,21 +293,32 @@ def main() -> None:
     p.add_argument("--games",      type=int,   default=3,   help="Partidas simultâneas (1-4)")
     p.add_argument("--ms",         type=int,   default=400, help="ms por lance")
     p.add_argument("--c-puct",     type=float, default=1.5)
-    p.add_argument("--checkpoint", type=str,   default=None)
+    p.add_argument("--checkpoint", type=str,   default=None, help="Checkpoint específico (padrão: campeão atual)")
+    p.add_argument("--checkpoint-dir", type=str, default=None, help="Diretório de checkpoints (padrão: igual ao treino)")
     args = p.parse_args()
 
     n = max(1, min(4, args.games))
 
-    # Localiza checkpoint
+    # Diretório de checkpoints — usa o mesmo padrão do TrainingConfig
+    from dama.training.config import TrainingConfig
+    ckpt_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else Path(TrainingConfig().checkpoint_dir)
+
+    # Localiza checkpoint — prioridade: campeão > último iter > latest
     ckpt_path: Path | None = None
+    ckpt_label_suffix = ""
     if args.checkpoint:
         ckpt_path = Path(args.checkpoint)
     else:
-        candidates = sorted(Path("checkpoints").glob("model_iter*.pt"))
-        if candidates:
-            ckpt_path = candidates[-1]
-        elif Path("checkpoints/model_latest.pt").exists():
-            ckpt_path = Path("checkpoints/model_latest.pt")
+        champion = ckpt_dir / "model_champion.pt"
+        if champion.exists():
+            ckpt_path = champion
+            ckpt_label_suffix = " [campeão]"
+        else:
+            candidates = sorted(ckpt_dir.glob("model_iter*.pt"))
+            if candidates:
+                ckpt_path = candidates[-1]
+            elif (ckpt_dir / "model_latest.pt").exists():
+                ckpt_path = ckpt_dir / "model_latest.pt"
 
     if ckpt_path is None or not ckpt_path.exists():
         print("Nenhum checkpoint encontrado. Treine com: bash treinar.sh")
@@ -315,7 +326,7 @@ def main() -> None:
 
     print(f"Carregando {ckpt_path} …")
     evaluator  = NNEvaluator.from_checkpoint(ckpt_path)
-    ckpt_label = ckpt_path.name
+    ckpt_label = ckpt_path.name + ckpt_label_suffix
 
     # Verifica peças na posição inicial
     pos = Position.initial()
