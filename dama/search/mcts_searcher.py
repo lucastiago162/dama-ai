@@ -24,6 +24,7 @@ import numpy as np
 
 from ..engine.movegen import generate_moves
 from ..engine.position import Move, Position
+from ..neural.nn_evaluator import VALUE_SCALE
 from .evaluator import Evaluator, HeuristicEvaluator
 from .mcts import C_PUCT, DIRICHLET_ALPHA, DIRICHLET_WEIGHT, MCTSNode
 from .opening_book import OpeningBook
@@ -109,11 +110,19 @@ class MCTSSearcher:
         moves = generate_moves(pos)
         if not moves:
             raise ValueError("Sem movimentos legais")
+
+        # Livro de abertura — consistente com search()
+        book_move = self._book.lookup(pos)
+        if book_move is not None and book_move in moves:
+            policy = {book_move: 1.0}
+            tensor_val = self._evaluator.evaluate(pos)
+            root_value_white = max(-1.0, min(1.0, tensor_val / VALUE_SCALE))
+            return book_move, policy, root_value_white
+
         if len(moves) == 1:
             # Único lance: política trivial; valor da posição via avaliador
             policy = {moves[0]: 1.0}
             tensor_val = self._evaluator.evaluate(pos)
-            from ..neural.nn_evaluator import VALUE_SCALE
             root_value_white = max(-1.0, min(1.0, tensor_val / VALUE_SCALE))
             return moves[0], policy, root_value_white
 
@@ -201,7 +210,6 @@ class MCTSSearcher:
                 return 0.0
 
         raw = self._evaluator.evaluate(node.pos)
-        from ..neural.nn_evaluator import VALUE_SCALE
         value = raw / VALUE_SCALE
         value = max(-1.0, min(1.0, value))
         return value if node.pos.turn_white else -value

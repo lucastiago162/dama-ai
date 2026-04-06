@@ -153,6 +153,20 @@ class Arena:
         Returns:
             +1.0 = brancas venceram, -1.0 = pretas venceram, 0.0 = empate
         """
+        # Cria os searchers uma única vez por partida (evita recriar OpeningBook a cada lance)
+        white_searcher = MCTSSearcher(
+            evaluator=white_eval,
+            c_puct=self.c_puct,
+            add_noise=False,
+            temperature=0.0,   # torneio: sempre melhor lance
+        )
+        black_searcher = MCTSSearcher(
+            evaluator=black_eval,
+            c_puct=self.c_puct,
+            add_noise=False,
+            temperature=0.0,
+        )
+
         pos = Position.initial()
         move_count = 0
 
@@ -165,13 +179,7 @@ class Arena:
             if move_count >= self.max_moves:
                 return 0.0
 
-            evaluator = white_eval if pos.turn_white else black_eval
-            searcher = MCTSSearcher(
-                evaluator=evaluator,
-                c_puct=self.c_puct,
-                add_noise=False,
-                temperature=0.0,   # torneio: sempre melhor lance
-            )
+            searcher = white_searcher if pos.turn_white else black_searcher
             move = searcher.search(pos, self.ms_per_move)
             pos = pos.apply_move(move)
             move_count += 1

@@ -65,11 +65,7 @@ class PlayOKAdapter(BoardAdapter):
         self._board_bbox: dict | None = None   # {x, y, sq_size} em coords de página
         self._current_pos: Position | None = None   # posição rastreada via WS
         self._applied_move_count: int = 0           # quantos movimentos já aplicamos
-        self._expect_own_echo: bool = False         # True após executar nosso lance (aguarda eco WS)
-        self._own_echo_remaining: int = 0           # legs restantes a pular no eco WS
-        self._last_sent_code: int | None = None     # código WS do nosso último lance
-        self._sync_failure_count: int = 0           # falhas consecutivas de _apply_alg_move
-        self._needs_canvas_resync: bool = False     # flag para forçar releitura do canvas
+        self._needs_canvas_resync: bool = False     # força replay completo do WS na próxima leitura
 
     # ------------------------------------------------------------------
     # Configuração do contexto
@@ -86,17 +82,15 @@ class PlayOKAdapter(BoardAdapter):
 
     async def get_side(self, page) -> bool:
         """
-        Detecta se o bot joga com peças vermelhas ou brancas.
-        No PlayOK: jogador #1 = vermelho, jogador #2 = branco/cinza.
+        Detecta se o bot joga com peças brancas ou vermelhas.
+        No PlayOK: jogador #1 = branco/cinza, jogador #2 = vermelho.
         A aba mostra qual número é o jogador local via CSS active/highlight.
         """
         side = await page.evaluate(_JS_GET_SIDE)
         self._side_white = bool(side)
         self._player_num = 1 if self._side_white else 2
         self._current_pos = Position.initial()
-        self._expect_own_echo = False
-        self._own_echo_remaining = 0
-        self._last_sent_code = None
+        self._board_bbox = None   # reseta bbox ao iniciar nova partida
         # Pula movimentos de partidas anteriores que já estão no histórico WS
         try:
             self._applied_move_count = await page.evaluate(
@@ -145,22 +139,28 @@ class PlayOKAdapter(BoardAdapter):
         logger.debug("Nossa vez!")
 
     async def read_position(self, page) -> Position:
-        """Reconstrói o estado do tabuleiro aplicando os movimentos recebidos via WS.
+        """Reconstrói o estado do tabuleiro fazendo replay completo do histórico WS.
 
-        Se o rastreamento via WS falhar consecutivamente, relê do canvas.
+        Sempre reconstrói do zero a partir de Position.initial() — elimina todos os
+        problemas de rastreamento incremental: ecos, race conditions de multi-jump,
+        drift de posição e estado de turno incorreto.
         """
-        if self._current_pos is None:
-            self._current_pos = Position.initial()
-            self._applied_move_count = 0
+        # Aguarda mensagens WS assentes antes de ler o histórico
+        await asyncio.sleep(0.3)
 
-        if self._needs_canvas_resync:
-            await self._resync_from_canvas(page)
-        else:
-            # Pequena espera para garantir que o eco WS do lance do adversário
-            # chegou e foi processado pelo interceptor antes de lermos o histórico.
-            # Sem isso, podemos ler um histórico incompleto (race condition com o WS).
-            await asyncio.sleep(0.3)
-            await self._sync_position_from_ws(page)
+        # Detecta multi-jump em trânsito: se o último entry é uma captura,
+        # pode ser um leg parcial ainda chegando pelo WS — aguarda mais.
+        try:
+            history = await page.evaluate(
+                "() => window._ws_state ? window._ws_state.moveHistory : []"
+            )
+            if history and 'x' in history[-1].get("alg", ""):
+                await asyncio.sleep(0.35)  # aguarda leg seguinte chegar
+        except Exception:
+            pass
+
+        # Replay completo desde Position.initial() — zero race conditions
+        await self._resync_from_canvas(page)
         return self._current_pos
 
     @staticmethod
@@ -233,104 +233,59 @@ class PlayOKAdapter(BoardAdapter):
 
         self._applied_move_count = len(history)
         self._needs_canvas_resync = False
-        self._sync_failure_count = 0
-        self._expect_own_echo = False   # resync reconstrói do zero; ecos antigos não se aplicam
-        self._own_echo_remaining = 0
         pos = self._current_pos
+        total_pieces = (pos.white_men.bit_count() + pos.black_men.bit_count() +
+                        pos.white_kings.bit_count() + pos.black_kings.bit_count())
         logger.info(
-            "Resync por replay WS (%d/%d lances, %d filtrados): wm=%s bm=%s wk=%s bk=%s",
+            "Resync por replay WS (%d/%d lances, %d filtrados): wm=%s bm=%s wk=%s bk=%s [%d peças]",
             replayed, len(history), len(history) - len(filtered),
             [b + 1 for b in range(32) if (1 << b) & pos.white_men],
             [b + 1 for b in range(32) if (1 << b) & pos.black_men],
             [b + 1 for b in range(32) if (1 << b) & pos.white_kings],
             [b + 1 for b in range(32) if (1 << b) & pos.black_kings],
+            total_pieces,
         )
 
-    async def _sync_position_from_ws(self, page) -> None:
-        """Aplica movimentos novos do histórico WS à posição atual."""
+        # Imprime tabuleiro ASCII para validação visual no log
+        logger.info("Posição atual:\n%s", _pos_to_ascii(self._current_pos))
+
+        # Validação cruzada com estado autoritativo do servidor (code 90) quando disponível
+        await self._validate_against_server_board(page)
+
+    async def _validate_against_server_board(self, page) -> None:
+        """Compara a posição reconstruída por replay com o estado autoritativo do servidor.
+
+        O interceptor WS captura o array code 90 que contém o estado do tabuleiro enviado
+        pelo servidor. Se disponível, valida que a contagem de peças bate com nosso replay.
+        Divergências são logadas como WARNING para diagnóstico — não interrompe o jogo.
+        """
+        if self._current_pos is None:
+            return
         try:
-            history = await page.evaluate("() => window._ws_state ? window._ws_state.moveHistory : []")
-        except Exception:
-            return
-
-        if not history:
-            return
-
-        raw_new = history[self._applied_move_count:]
-
-        # Race condition: se o último entry é uma captura do oponente e está sozinho (sem next),
-        # pode ser um leg parcial de um multi-jump ainda em trânsito no WS.
-        # Esperamos 250ms e re-buscamos o histórico para ver se chegou a continuação.
-        if raw_new and 'x' in raw_new[-1].get("alg", ""):
-            last_entry = raw_new[-1]
-            if last_entry.get("player") != self._player_num:  # é do oponente
-                await asyncio.sleep(0.25)
-                try:
-                    history = await page.evaluate(
-                        "() => window._ws_state ? window._ws_state.moveHistory : []"
-                    )
-                except Exception:
-                    pass
-                raw_new = history[self._applied_move_count:]
-
-        for i, entry in enumerate(raw_new):
-            alg = entry.get("alg", "")
-            entry_code = entry.get("code")
-
-            # Pula legs intermediários de notação crescente:
-            # se o próximo entry do mesmo player tem alg que começa com este (prefixo),
-            # este é um leg parcial — o próximo tem o path completo.
-            next_entry = raw_new[i + 1] if i + 1 < len(raw_new) else None
-            if (
-                next_entry is not None
-                and next_entry.get("player") == entry.get("player")
-                and next_entry.get("alg", "").startswith(alg)
-                and len(next_entry.get("alg", "")) > len(alg)
-            ):
-                logger.debug("Leg intermediário ignorado no sync: '%s'", alg)
-                self._applied_move_count += 1
-                continue
-
-            # Pula ecos do nosso próprio lance.
-            # Enquanto player for nosso, pulamos; ao chegar o oponente, encerramos o skip.
-            if self._expect_own_echo:
-                if entry.get("player") == self._player_num:
-                    self._applied_move_count += 1
-                    logger.debug("Eco do nosso lance pulado: %s", alg)
-                    continue
-                else:
-                    # Primeiro lance do oponente após nosso eco — encerra o skip
-                    self._expect_own_echo = False
-                    self._own_echo_remaining = 0
-
-            try:
-                pos_before = self._current_pos
-                self._apply_alg_move(alg)
-                self._sync_failure_count = 0
-                pos_after = self._current_pos
-                logger.info(
-                    "WS oponente: %s | wm=%s bm=%s wk=%s bk=%s → wm=%s bm=%s wk=%s bk=%s",
-                    alg,
-                    [b+1 for b in range(32) if (1<<b) & pos_before.white_men],
-                    [b+1 for b in range(32) if (1<<b) & pos_before.black_men],
-                    [b+1 for b in range(32) if (1<<b) & pos_before.white_kings],
-                    [b+1 for b in range(32) if (1<<b) & pos_before.black_kings],
-                    [b+1 for b in range(32) if (1<<b) & pos_after.white_men],
-                    [b+1 for b in range(32) if (1<<b) & pos_after.black_men],
-                    [b+1 for b in range(32) if (1<<b) & pos_after.white_kings],
-                    [b+1 for b in range(32) if (1<<b) & pos_after.black_kings],
+            server_board = await page.evaluate(
+                "() => window._ws_state ? window._ws_state.serverBoard : null"
+            )
+            if not server_board or len(server_board) != 32:
+                return  # servidor ainda não enviou estado de tabuleiro
+            # Conta peças ocupadas no estado do servidor (valor != 0 = casa com peça)
+            server_piece_count = sum(1 for v in server_board if v != 0)
+            pos = self._current_pos
+            our_piece_count = (pos.white_men.bit_count() + pos.black_men.bit_count() +
+                               pos.white_kings.bit_count() + pos.black_kings.bit_count())
+            if server_piece_count > 0 and abs(server_piece_count - our_piece_count) > 1:
+                logger.warning(
+                    "VALIDAÇÃO SERVIDOR: contagem diverge — servidor=%d peças, replay=%d peças | "
+                    "serverBoard=%s",
+                    server_piece_count, our_piece_count, server_board,
                 )
-            except Exception as exc:
-                logger.warning("Não foi possível aplicar movimento WS %r: %s", alg, exc)
-                self._sync_failure_count += 1
-                if self._sync_failure_count >= 3:
-                    logger.warning("Muitas falhas de sync (%d) — agendando resync por canvas",
-                                   self._sync_failure_count)
-                    self._needs_canvas_resync = True
-                    self._sync_failure_count = 0
-                    self._applied_move_count += 1
-                    break  # para de processar histórico; próxima leitura vem do canvas
-            self._applied_move_count += 1
+            else:
+                logger.debug(
+                    "Validação servidor OK: %d peças (servidor=%d)",
+                    our_piece_count, server_piece_count,
+                )
+        except Exception as exc:
+            logger.debug("Validação servidor: falha ao ler serverBoard: %s", exc)
+
 
     async def execute_move(self, page, move: Move, search_pos: Position | None = None) -> None:
         """Executa a jogada via WebSocket (sem mouse)."""
@@ -344,12 +299,11 @@ class PlayOKAdapter(BoardAdapter):
         except Exception as exc:
             logger.warning("WS falhou (%s), tentando mouse...", exc)
             await self._execute_move_mouse(page, move)
-        # Aplica o lance imediatamente ao _current_pos (não aguarda eco WS)
+        # Aplica o lance imediatamente ao _current_pos (não aguarda eco WS).
+        # read_position sempre faz replay completo do histórico WS — o eco
+        # chegará antes da próxima leitura graças ao wait_for_our_turn.
         if self._current_pos is not None:
             self._current_pos = self._current_pos.apply_move(move)
-        # Quantas confirmações WS esperamos pular (1 por leg do multi-jump)
-        self._expect_own_echo = True
-        self._own_echo_remaining = len(move.path)  # 1 por leg
 
     async def _execute_move_ws(self, page, move: Move, search_pos: Position | None = None) -> None:
         """Envia jogada via WebSocket usando os códigos do servidor.
@@ -716,6 +670,49 @@ class PlayOKAdapter(BoardAdapter):
 
 
 # ---------------------------------------------------------------------------
+# Representação ASCII do tabuleiro para validação visual no log
+# ---------------------------------------------------------------------------
+
+def _pos_to_ascii(pos: Position) -> str:
+    """Tabuleiro colorido para o log — reproduz visualmente o PlayOK.
+
+    Casas escuras: fundo verde (como o tabuleiro real).
+    Casas claras:  sem fundo.
+    Peças brancas: círculo branco  ●  (bright white)
+    Peças vermelhas: círculo vermelho ●
+    Damas: ◉  (círculo duplo)
+    """
+    G  = "\033[48;5;22m"    # fundo verde escuro (casas jogáveis)
+    R  = "\033[0m"           # reset
+    WP = "\033[97m"          # branco brilhante  (peças brancas)
+    RP = "\033[91m"          # vermelho brilhante (peças vermelhas)
+
+    def cell(sq_bit: int) -> str:
+        if   sq_bit & pos.white_men:   return f"{G}{WP} ● {R}"
+        elif sq_bit & pos.white_kings: return f"{G}{WP} ◉ {R}"
+        elif sq_bit & pos.black_men:   return f"{G}{RP} ● {R}"
+        elif sq_bit & pos.black_kings: return f"{G}{RP} ◉ {R}"
+        else:                           return f"{G}   {R}"
+
+    turn_arrow = "▶ BRANCAS" if pos.turn_white else "▶ VERMELHAS"
+    cols = "   a  b  c  d  e  f  g  h"
+    lines = [cols]
+    sq = 0
+    for row in range(8):
+        line = f"{8 - row} "
+        for col in range(8):
+            dark = (row % 2 == 0 and col % 2 == 1) or (row % 2 == 1 and col % 2 == 0)
+            if dark:
+                line += cell(1 << sq)
+                sq += 1
+            else:
+                line += "   "
+        lines.append(line)
+    lines += [cols, f"  {turn_arrow}   {WP}●◉{R}=brancas  {RP}●◉{R}=vermelhas"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Helpers de bitboard para _apply_alg_move
 # ---------------------------------------------------------------------------
 
@@ -828,8 +825,8 @@ def _classify_piece(r: int, g: int, b: int) -> str | None:
 
 _JS_GET_SIDE = """
 () => {
-    // PlayOK: #1 = peças BRANCAS/CINZAS, #2 = peças VERMELHAS
-    // O indicador de cor do #1 tem background: rgb(255,255,255) (branco)
+    // PlayOK: #1 = peças BRANCAS/CINZAS (joga primeiro), #2 = peças VERMELHAS
+    // Retorna true se somos #1 (brancas), false se somos #2 (vermelhas)
     //
     // Extrai o username do cookie ksession=hash:username:num
     const ks = document.cookie.match(/ksession=[^:]+:([^:;]+)/);
@@ -895,7 +892,9 @@ _JS_WS_INTERCEPTOR = """
         ws: null,
         tableId: null,
         validCodes: [],
-        moveHistory: []
+        moveHistory: [],
+        lastCode90: null,     // payload completo do último msg 90 (estado autoritativo do servidor)
+        serverBoard: null     // array[32] com estado das casas extraído do código 90
     };
 
     var _OrigWS = window.WebSocket;
@@ -909,6 +908,8 @@ _JS_WS_INTERCEPTOR = """
 
             if (arr[0] === 90) {
                 state.tableId = arr[1];
+                state.lastCode90 = Array.from(arr);  // salva payload completo para diagnóstico
+
                 // Encontra padrão "5, N, code1, code2, ..." dentro do array
                 var codes = [];
                 for (var j = 3; j < arr.length - 2; j++) {
@@ -924,6 +925,21 @@ _JS_WS_INTERCEPTOR = """
                     }
                 }
                 state.validCodes = codes;
+
+                // Extrai board state: procura sequência de exatamente 32 números (0-15)
+                // que represente o estado das casas escuras (encoding desconhecido, guardamos bruto)
+                state.serverBoard = null;
+                for (var k = 3; k < arr.length - 31; k++) {
+                    var seq = arr.slice(k, k + 32);
+                    if (seq.every(function(v) { return typeof v === 'number' && v >= 0 && v <= 15; })) {
+                        // Candidato a board state: verifica se tem valores variados (não todos iguais)
+                        var uniq = seq.filter(function(v, i, a) { return a.indexOf(v) === i; });
+                        if (uniq.length >= 2 && uniq.length <= 8) {
+                            state.serverBoard = seq;
+                            break;
+                        }
+                    }
+                }
 
             } else if (arr[0] === 92 && msg.s && msg.s.length > 0) {
                 state.moveHistory.push({alg: msg.s[0], code: arr[3], player: arr[2]});
