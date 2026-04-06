@@ -78,6 +78,12 @@ class Searcher:
         elif total_pieces <= 10:
             time_limit_ms = int(time_limit_ms * 1.5)
 
+        # Zera contadores por busca (log correto por jogada)
+        self._nodes = 0
+        # Decai o histórico entre buscas para evitar contaminação acumulativa
+        if self._history:
+            self._history = {k: v // 2 for k, v in self._history.items() if v > 1}
+
         timer = Timer(time_limit_ms)
         best_move: Move | None = None
         prev_score: int = 0
@@ -251,7 +257,12 @@ class Searcher:
                     reduction = 2 if move_idx >= 8 else 1
                     score = -self._negamax(child, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, timer)
                     if score <= alpha:
-                        continue  # confirma que o move é ruim — descarta
+                        # Confirma que o move é ruim — ainda atualiza best_score
+                        # mas não atualiza alpha nem entra no cutoff
+                        if score > best_score:
+                            best_score = score
+                            best_move_ = move
+                        continue
                     # Falhou high na busca reduzida — refaz com profundidade completa
                     score = -self._negamax(child, depth - 1, -alpha - 1, -alpha, ply + 1, timer)
                 else:

@@ -27,7 +27,9 @@ _START_BM = sum(1 << i for i in range(0, 12))
 
 
 def _move(fr: int, to: int) -> Move:
-    return Move(from_sq=fr, path=(to,), captures=0, promotes=False)
+    from ..engine.bitboard import WHITE_PROMOTION_MASK, BLACK_PROMOTION_MASK
+    promotes = bool((1 << to) & (WHITE_PROMOTION_MASK | BLACK_PROMOTION_MASK))
+    return Move(from_sq=fr, path=(to,), captures=0, promotes=promotes)
 
 
 def _apply(pos: Position, fr: int, to: int) -> Position:

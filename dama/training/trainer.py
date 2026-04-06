@@ -59,6 +59,13 @@ class Trainer:
         self.device = device
         self._iteration = 0
 
+        self._champion_path = Path(self.cfg.checkpoint_dir) / "model_champion.pt"
+
+        # Se não vai retomar, apaga o campeão antigo para não contaminar o novo treino
+        if not resume and self._champion_path.exists():
+            self._champion_path.unlink()
+            logger.info("Campeão antigo removido (--no-resume): novo torneio será feito.")
+
         self._model, self._iteration = self._load_or_create_model(resume)
         self._optimizer = optim.Adam(
             self._model.parameters(),
@@ -70,9 +77,11 @@ class Trainer:
         )
         self._value_loss_fn = nn.MSELoss()
 
+        # Restaura optimizer + scheduler se houver estado salvo
+        self._load_optimizer_state(resume)
+
         self._buffer = self._load_or_create_buffer(resume)
         self._loss_history: list[float] = []
-        self._champion_path = Path(self.cfg.checkpoint_dir) / "model_champion.pt"
 
     # ------------------------------------------------------------------
     # Loop principal
@@ -93,6 +102,9 @@ class Trainer:
         if self.cfg.arena_every > 0 and not self._champion_path.exists():
             self._init_champion()
 
+        # Iteração final real (usada no dashboard)
+        final_iteration = self._iteration + total
+
         for _ in range(total):
             self._iteration += 1
             t0 = time.time()
@@ -108,7 +120,7 @@ class Trainer:
                 self._scheduler.step()
                 logger.info(
                     "Iter %d/%d | erro=%.1f%% | lr=%.6f | buffer=%d | %.1fs",
-                    self._iteration, self._iteration + total - 1,
+                    self._iteration, final_iteration,
                     avg_loss * 100,
                     self._scheduler.get_last_lr()[0],
                     len(self._buffer),
@@ -123,7 +135,7 @@ class Trainer:
             if on_iteration is not None:
                 on_iteration({
                     "iter":        self._iteration,
-                    "total":       self._iteration + total - 1,
+                    "total":       final_iteration,
                     "loss":        avg_loss,
                     "lr":          self._scheduler.get_last_lr()[0] if avg_loss else self.cfg.lr,
                     "buffer":      len(self._buffer),
@@ -235,21 +247,46 @@ class Trainer:
     # ------------------------------------------------------------------
 
     def _init_champion(self) -> None:
-        """Roda torneio entre checkpoints existentes para definir o campeão inicial."""
+        """Define o campeão inicial a partir dos checkpoints desta sessão de treino.
+
+        Só considera checkpoints compatíveis com a arquitetura atual (mesmo hidden_size
+        e n_blocks). Checkpoints de treinos anteriores com arquitetura diferente são
+        ignorados para evitar comparações injustas.
+
+        Se não houver checkpoints compatíveis, usa o modelo atual como campeão base.
+        """
         ckpt_dir = Path(self.cfg.checkpoint_dir)
-        checkpoints = sorted(ckpt_dir.glob("model_iter*.pt"))
-        if not checkpoints:
+        all_checkpoints = sorted(ckpt_dir.glob("model_iter*.pt"))
+
+        # Filtra apenas checkpoints com mesma arquitetura do modelo atual
+        compatible = []
+        for ckpt in all_checkpoints:
+            try:
+                data = torch.load(ckpt, map_location="cpu", weights_only=True)
+                if (data.get("hidden_size") == self.cfg.hidden_size and
+                        data.get("n_blocks") == self.cfg.n_blocks):
+                    compatible.append(ckpt)
+            except Exception:
+                pass
+
+        if not compatible:
+            # Sem checkpoints compatíveis: modelo atual vira campeão base
             NNEvaluator(self._model).save(self._champion_path)
-            logger.info("Campeão inicial: modelo atual (sem checkpoints anteriores).")
+            logger.info(
+                "Campeão inicial: modelo atual (hidden=%d, blocks=%d) — sem checkpoints compatíveis.",
+                self.cfg.hidden_size, self.cfg.n_blocks,
+            )
             return
 
         logger.info(
-            "Inicializando campeão via torneio de %d checkpoints...", len(checkpoints)
+            "Inicializando campeão via torneio de %d checkpoints compatíveis (hidden=%d, blocks=%d)...",
+            len(compatible), self.cfg.hidden_size, self.cfg.n_blocks,
         )
 
         import shutil
-        shutil.copy2(checkpoints[0], self._champion_path)
-        logger.info("Campeão inicial: %s", checkpoints[0].name)
+        # Começa com o checkpoint mais recente como favorito
+        shutil.copy2(compatible[-1], self._champion_path)
+        logger.info("Campeão inicial: %s (mais recente)", compatible[-1].name)
 
         arena = Arena(
             n_games=self.cfg.arena_games,
@@ -257,7 +294,8 @@ class Trainer:
             min_win_rate=self.cfg.arena_min_win_rate,
         )
 
-        for ckpt in checkpoints[1:]:
+        # Desafia o mais recente com os anteriores (do mais velho para o penúltimo)
+        for ckpt in reversed(compatible[:-1]):
             challenger = NNEvaluator.from_checkpoint(ckpt)
             champion = NNEvaluator.from_checkpoint(self._champion_path)
             result = arena.compare(challenger, champion)
@@ -300,13 +338,21 @@ class Trainer:
             )
 
     def _save_checkpoint(self, final: bool = False) -> None:
-        """Salva modelo e buffer."""
+        """Salva modelo, optimizer, scheduler e buffer."""
         evaluator = NNEvaluator(self._model)
 
         ckpt_path = self.cfg.checkpoint_path(self._iteration)
         evaluator.save(ckpt_path)
         evaluator.save(self.cfg.latest_model_path())
         self._buffer.save(self.cfg.buffer_path)
+
+        # Salva estado do optimizer e scheduler para resume preciso
+        opt_path = Path(self.cfg.checkpoint_dir) / "optimizer_state.pt"
+        torch.save({
+            "optimizer": self._optimizer.state_dict(),
+            "scheduler": self._scheduler.state_dict(),
+            "iteration": self._iteration,
+        }, opt_path)
 
         logger.info(
             "Checkpoint salvo: iter=%d, path=%s%s",
@@ -345,6 +391,36 @@ class Trainer:
         model.eval()
         logger.info("Novo modelo criado: %d parâmetros", model.num_parameters)
         return model, 0
+
+    def _load_optimizer_state(self, resume: bool) -> None:
+        """Restaura optimizer e scheduler do disco se existir e for compatível."""
+        if not resume:
+            return
+        opt_path = Path(self.cfg.checkpoint_dir) / "optimizer_state.pt"
+        if not opt_path.exists():
+            # Sem estado salvo: avança o scheduler manualmente para o lr correto
+            # (evita reiniciar em lr=1e-3 após iter 60 com lr_decay=0.995)
+            for _ in range(self._iteration):
+                self._scheduler.step()
+            if self._iteration > 0:
+                logger.info(
+                    "Scheduler avançado %d passos → lr=%.6f",
+                    self._iteration, self._scheduler.get_last_lr()[0],
+                )
+            return
+        try:
+            state = torch.load(opt_path, map_location=self.device, weights_only=True)
+            self._optimizer.load_state_dict(state["optimizer"])
+            self._scheduler.load_state_dict(state["scheduler"])
+            logger.info(
+                "Optimizer e scheduler restaurados (iter salvo=%d, lr=%.6f)",
+                state.get("iteration", "?"),
+                self._scheduler.get_last_lr()[0],
+            )
+        except Exception as exc:
+            logger.warning("Falha ao restaurar optimizer state (%s) — avançando scheduler.", exc)
+            for _ in range(self._iteration):
+                self._scheduler.step()
 
     def _load_or_create_buffer(self, resume: bool) -> ReplayBuffer:
         buf_path = Path(self.cfg.buffer_path)

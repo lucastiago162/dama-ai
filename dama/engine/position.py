@@ -131,10 +131,12 @@ class Position:
     # ------------------------------------------------------------------
 
     def is_terminal(self) -> bool:
-        """Posição terminal quando um lado não tem peças."""
+        """Posição terminal quando um lado não tem peças ou não tem movimentos."""
+        from .movegen import generate_moves
         return (
             not self.white_pieces
             or not self.black_pieces
+            or not generate_moves(self)
         )
 
     # ------------------------------------------------------------------

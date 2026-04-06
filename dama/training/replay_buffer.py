@@ -88,7 +88,9 @@ class ReplayBuffer:
                 f"Buffer tem apenas {len(self._buffer)} exemplos, "
                 f"pediu {batch_size}"
             )
-        indices = np.random.choice(len(self._buffer), size=batch_size, replace=False)
+        # replace=True: amostragem com reposição — padrão em replay buffers.
+        # Com replace=False e buffer pequeno, os mesmos exemplos sempre aparecem juntos.
+        indices = np.random.choice(len(self._buffer), size=batch_size, replace=True)
         examples = [self._buffer[i] for i in indices]
 
         encoded = np.stack([e.encoded for e in examples])

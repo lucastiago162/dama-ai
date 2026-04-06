@@ -23,7 +23,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # Carrega configuração base (env / .env)
-    from dama.bot.config import Config
+    from dama.runner.config import Config
 
     overrides: dict = {}
     if args.url:
@@ -45,7 +45,7 @@ def main() -> None:
         stream=sys.stdout,
     )
 
-    from dama.bot.game_loop import run
+    from dama.runner.game_loop import run
 
     try:
         asyncio.run(run(config))
