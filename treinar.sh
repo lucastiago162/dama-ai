@@ -5,7 +5,7 @@
 python scripts/train.py \
     --workers 20 \
     --iterations 10000 \
-    --games 50 \
-    --ms 400 \
+    --games 100 \
+    --ms 200 \
     --device cpu \
     --log-level WARNING
