@@ -9,3 +9,12 @@ python scripts/train.py \
     --ms 200 \
     --device cpu \
     --log-level WARNING
+
+
+python scripts/train.py \
+    --workers 10 \
+    --iterations 10000 \
+    --games 100 \
+    --ms 200 \
+    --device cpu \
+    --log-level WARNING
