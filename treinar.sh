@@ -2,19 +2,10 @@
 # Inicia o treino da IA com até 20 workers de self-play.
 # Execute da raiz do projeto: bash treinar.sh
 
-python scripts/train.py \
-    --workers 20 \
+python3 scripts/train.py \
+    --workers 120 \
     --iterations 10000 \
     --games 100 \
-    --ms 200 \
-    --device cpu \
-    --log-level WARNING
-
-
-python scripts/train.py \
-    --workers 10 \
-    --iterations 10000 \
-    --games 100 \
-    --ms 200 \
+    --ms 400 \
     --device cpu \
     --log-level WARNING
