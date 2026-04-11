@@ -86,6 +86,20 @@ def play_one_game(
     history: list[tuple[Any, bool, float, Any]] = []
     move_count = 0
 
+    # Cria os dois searchers uma vez por partida (evita recriar OpeningBook a cada lance)
+    searcher_explore = MCTSSearcher(
+        evaluator=evaluator,
+        c_puct=c_puct,
+        add_noise=True,
+        temperature=1.0,
+    )
+    searcher_exploit = MCTSSearcher(
+        evaluator=evaluator,
+        c_puct=c_puct,
+        add_noise=False,
+        temperature=0.0,
+    )
+
     while True:
         moves = generate_moves(pos)
 
@@ -99,14 +113,7 @@ def play_one_game(
             draw_reason = f"limite de {MAX_MOVES} lances"
             break
 
-        temperature = 1.0 if move_count < TEMP_THRESHOLD else 0.0
-
-        searcher = MCTSSearcher(
-            evaluator=evaluator,
-            c_puct=c_puct,
-            add_noise=(move_count < TEMP_THRESHOLD),
-            temperature=temperature,
-        )
+        searcher = searcher_explore if move_count < TEMP_THRESHOLD else searcher_exploit
 
         encoded = position_to_tensor(pos).numpy()
         turn_white = pos.turn_white
