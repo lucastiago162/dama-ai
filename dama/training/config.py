@@ -66,8 +66,8 @@ class TrainingConfig:
     # Treinamento
     batch_size: int = 512
     n_epochs: int = 20                  # era 10 — mais atualização por iteração
-    lr: float = 1e-3
-    lr_decay: float = 0.995
+    lr: float = 1e-4
+    lr_decay: float = 0.9999
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
     min_buffer_size: int = 1_000
