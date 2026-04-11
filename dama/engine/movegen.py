@@ -102,18 +102,29 @@ def _man_capture_rec(
         # remove a peça capturada da ocupação para permitir saltos posteriores.
         new_occupied = (occupied & ~(1 << sq) & ~enemy_bit) | land_bit
 
+        # Promoção: peão deve parar imediatamente ao atingir a fileira de coroação.
+        # Não pode continuar capturando a partir dela (regra das damas brasileiras).
+        if land_bit & promo_mask:
+            result.append(Move(
+                from_sq=origin,
+                path=tuple(new_path),
+                captures=new_captured,
+                promotes=True,
+            ))
+            extended = True
+            continue
+
         deeper = _man_capture_rec(
             origin, land_sq, new_occupied, enemies, promo_mask,
             new_path, new_captured, result,
         )
         if not deeper:
             # Fim da cadeia — registra este lance
-            promotes = bool(land_bit & promo_mask)
             result.append(Move(
                 from_sq=origin,
                 path=tuple(new_path),
                 captures=new_captured,
-                promotes=promotes,
+                promotes=False,
             ))
         extended = True
 

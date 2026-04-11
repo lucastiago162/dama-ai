@@ -182,12 +182,17 @@ class PlayOKAdapter(BoardAdapter):
             next_entry = entries[i + 1] if i + 1 < len(entries) else None
             if (
                 next_entry is not None
-                and next_entry.get("player") == entry.get("player")
                 and next_entry.get("alg", "").startswith(alg)
                 and len(next_entry.get("alg", "")) > len(alg)
             ):
-                # Este é um leg intermediário — o próximo tem o path completo
-                logger.debug("Notação crescente: descartando leg parcial '%s'", alg)
+                # Este é um leg intermediário — o próximo tem o path completo.
+                # Nota: não checamos player ID porque o PlayOK pode enviar legs
+                # do mesmo movimento com player IDs diferentes entre leg e conclusão.
+                # O critério de prefixo de notação é suficiente: se alg N é prefixo
+                # de alg N+1, é obrigatoriamente o mesmo movimento (mesma peça —
+                # dois movimentos distintos não podem começar na mesma casa consecutivamente).
+                logger.debug("Notação crescente: descartando leg parcial '%s' (player=%s → %s)",
+                             alg, entry.get("player"), next_entry.get("player"))
                 continue
             result.append(entry)
         return result
