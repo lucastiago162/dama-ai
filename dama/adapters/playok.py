@@ -182,15 +182,18 @@ class PlayOKAdapter(BoardAdapter):
             next_entry = entries[i + 1] if i + 1 < len(entries) else None
             if (
                 next_entry is not None
+                and 'x' in alg                                      # só capturas têm notação crescente
                 and next_entry.get("alg", "").startswith(alg)
                 and len(next_entry.get("alg", "")) > len(alg)
             ):
-                # Este é um leg intermediário — o próximo tem o path completo.
-                # Nota: não checamos player ID porque o PlayOK pode enviar legs
-                # do mesmo movimento com player IDs diferentes entre leg e conclusão.
-                # O critério de prefixo de notação é suficiente: se alg N é prefixo
-                # de alg N+1, é obrigatoriamente o mesmo movimento (mesma peça —
-                # dois movimentos distintos não podem começar na mesma casa consecutivamente).
+                # Este é um leg intermediário de captura múltipla.
+                # O check 'x' in alg é a salvaguarda contra falsos positivos:
+                # - Movimentos simples ("d4-e5") nunca são prefixo de capturas
+                # - Após uma captura "AxyB", a casa A fica vazia, então o próximo
+                #   jogador não pode iniciar de A — logo se alg_next começa com
+                #   "AxyB", é obrigatoriamente continuação do mesmo multi-jump.
+                # Não checamos player ID: o PlayOK às vezes ecoa legs do mesmo
+                # multi-jump com player IDs diferentes.
                 logger.debug("Notação crescente: descartando leg parcial '%s' (player=%s → %s)",
                              alg, entry.get("player"), next_entry.get("player"))
                 continue
@@ -370,10 +373,32 @@ class PlayOKAdapter(BoardAdapter):
                     legal_moves = generate_moves(ref_pos)
                     sorted_moves = sorted(legal_moves, key=code_key)
                     if len(sorted_codes) != len(sorted_moves):
-                        raise PositionDriftError(
-                            f"Divergência persistente após resync: {len(sorted_codes)} WS vs "
-                            f"{len(sorted_moves)} engine"
-                        )
+                        # Fallback: se há exatamente 1 código WS, o servidor só aceita
+                        # 1 movimento — tentamos casar pelo code_key. Isso ocorre quando
+                        # o engine gerou movimentos extras por drift de posição.
+                        if len(sorted_codes) == 1:
+                            the_code = sorted_codes[0]
+                            match = next(
+                                (m for m in legal_moves if code_key(m) == the_code),
+                                None,
+                            )
+                            if match is not None:
+                                logger.warning(
+                                    "Fallback 1-código: usando move %d→%d (code=%d)",
+                                    match.from_sq + 1, match.path[0] + 1, the_code,
+                                )
+                                sorted_moves = [match]
+                                sorted_codes = [the_code]
+                            else:
+                                raise PositionDriftError(
+                                    f"Divergência persistente após resync: {len(sorted_codes)} WS vs "
+                                    f"{len(legal_moves)} engine — code {the_code} não casou com nenhum movimento"
+                                )
+                        else:
+                            raise PositionDriftError(
+                                f"Divergência persistente após resync: {len(sorted_codes)} WS vs "
+                                f"{len(sorted_moves)} engine"
+                            )
 
                 # Encontra o índice do movimento pelo primeiro destino
                 move_idx = next(

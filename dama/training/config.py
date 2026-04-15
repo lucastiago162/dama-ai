@@ -57,7 +57,7 @@ class TrainingConfig:
     ms_per_move: int = 800              # era 400 — MCTS mais profundo = dados melhores
     n_workers: int | None = None        # None = cpu_count()
     c_puct: float = 1.5
-    value_td_lambda: float = 0.5        # blend MCTS Q (0) ↔ outcome final (1)
+    value_td_lambda: float = 0.75       # blend MCTS Q (0) ↔ outcome final (1)
 
     # Rede neural
     hidden_size: int = 256
